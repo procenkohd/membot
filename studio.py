@@ -108,7 +108,8 @@ def initial(kind, uid, selected=None):
 
 
 def next_holiday(spec, uid):
-    index = render_store.draw_holiday(uid, len(greetings.HOLIDAYS), spec.get("holiday"))
+    index = render_store.draw_holiday(uid, len(greetings.HOLIDAYS), spec.get("holiday"),
+                                      featured=greetings.FEATURED)
     title, wish = greetings.HOLIDAYS[index]
     spec.update(holiday=index, text=title, wish=wish)
 
@@ -165,7 +166,10 @@ def result_kb(token, spec, submitted=False, starred=False):
                 rows.insert(1, [button(("✓ " if value == form else "") + label, f"qform:{token}:{value}")
                                 for value, label in zip(("m", "f"), options)])
         if kind in ("card", "document"):
-            extra = [button("👤 Портрет", f"sphoto:{token}")]
+            label = "👤 Портрет"
+            if kind == "card":
+                label = "👤 Изменить фото" if spec.get("photo") else "👤 Добавить фото"
+            extra = [button(label, f"sphoto:{token}")]
             if kind == "document":
                 extra.insert(0, button("✏️ Имя", f"stext:{token}"))
             rows.append(extra)
@@ -239,6 +243,15 @@ def favorites(uid, page=0):
     return "выбери оформление для новой картинки", keyboard(rows)
 
 
+def step_prompt(step, spec):
+    if step in ("photo_optional", "change_photo") and spec.get("kind") == "card":
+        prompt = "пришли фото. вырежу человека, кота или что там у тебя и добавлю на открытку."
+        if step == "photo_optional":
+            prompt += " можно и «Без фото»."
+        return prompt
+    return PROMPTS[step]
+
+
 async def ask(message, state, step, spec, *, edit=None, page=0, replace=False):
     key = uuid4().hex[:10]
     options = OPTIONS.get(step, [])
@@ -263,7 +276,7 @@ async def ask(message, state, step, spec, *, edit=None, page=0, replace=False):
     if nav:
         rows.append(nav)
     rows.append([button("✖️ Отмена", f"studio:{key}:cancel")])
-    prompt = PROMPTS[step]
+    prompt = step_prompt(step, spec)
     if step in ("card", "document") and field(step) in spec:
         prompt += ("\nдля обычной открытки — " if step == "card" and not spec.get("favorite") else "\nоформление — ") + STYLES[step][current(spec)] + ". его можно сменить под картинкой."
     if edit and step == "quote_text":
@@ -424,8 +437,8 @@ def register(dp, main_kb, reset_state, render_image, find_render):
             elif value == "own":
                 await ask(message, state, "occasion", spec)
             else:
-                _, title, wish = art.CARDS[int(value)]
-                spec.update(text=title, wish=wish, preset=int(value))
+                spec.update(text=art.CARDS[int(value)][1], preset=int(value))
+                greetings.next_wish(spec)
                 spec.setdefault("style", int(value == "1"))
                 await ask(message, state, "photo_optional", spec)
         elif step == "document" and value == "own":
@@ -465,7 +478,7 @@ def register(dp, main_kb, reset_state, render_image, find_render):
         text = (message.text or message.caption or "").strip()
         if step in ("news_photo", "degrade_photo", "photo_optional", "change_photo", "background"):
             if not message.photo and not (message.document and (message.document.mime_type or "").startswith("image/")):
-                await message.answer(PROMPTS[step])
+                await ask(message, state, step, spec, edit=edit)
                 return
             key = "background" if step == "background" else "photo"
             spec[key] = message.photo[-1].file_id if message.photo else message.document.file_id
@@ -530,6 +543,7 @@ def register(dp, main_kb, reset_state, render_image, find_render):
             elif step == "occasion":
                 spec.pop("holiday", None)
                 spec.pop("preset", None)
+                spec.pop("wish_history", None)
                 title, _, wish = text.partition("\n")
                 spec.update(text=title.strip(), wish=wish.strip())
                 spec.setdefault("style", 0)
@@ -603,9 +617,7 @@ def register(dp, main_kb, reset_state, render_image, find_render):
             if action == "daily" and kind == "card" and "holiday" in spec:
                 next_holiday(spec, uid)
             elif action == "rewish" and kind == "card" and "preset" in spec:
-                name, _, first = art.CARDS[spec["preset"]]
-                choices = (first, *greetings.WISHES[name])
-                spec["wish"] = choices[(choices.index(spec["wish"])+1) % len(choices)]
+                greetings.next_wish(spec)
             elif action == "relead" and kind == "news":
                 history = spec.get("history", [])
                 spec["lead"] = await asyncio.to_thread(news_leads.pick, spec["text"], history)

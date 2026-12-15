@@ -298,7 +298,8 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         await self.send(click=self.result("prev:"))
         spec = self.entry()["spec"]
         self.assertEqual(spec["style"], len(art.BACKGROUNDS)-1)
-        self.assertEqual((spec["text"], spec["wish"]), art.CARDS[18][1:])
+        self.assertEqual(spec["text"], art.CARDS[18][1])
+        self.assertIn(spec["wish"], greetings.WISHES[art.CARDS[18][0]])
         self.assertEqual(spec["photo"], "src")
         await self.send(click=self.result("spin:"))
         self.assertNotEqual(self.entry()["spec"]["style"], spec["style"])
@@ -383,16 +384,19 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.entry()["spec"]["wish"], "Новая подпись")
         self.assertEqual(len([r for r in self.requests if r.__api_method__ == "sendPhoto"]), 1)
 
-    async def test_three_wishes(self):
+    async def test_wish_cycle(self):
         self.assertEqual(set(greetings.WISHES), {c[0] for c in art.CARDS})
         await self.send("🌹 Открытка")
         await self.pick("0")
+        self.assertIn("вырежу", self.latest("sendMessage").text)
+        await self.send("???")
+        self.assertIn("вырежу", self.latest("sendMessage").text)
         await self.pick("skip")
         wishes = set()
-        for i in range(3):
+        for i in range(6):
             wishes.add(self.entry()["spec"]["wish"])
             await self.send(click=self.result("rewish:"))
-        self.assertEqual(len(wishes), 3)
+        self.assertEqual(len(wishes), 6)
 
     async def test_news_lead_auto_custom_skip_and_replace_photo(self):
         await self.send("📰 Новость")
@@ -562,7 +566,11 @@ class FormatTests(unittest.TestCase):
         for col in zip(*greetings.HOLIDAYS, strict=True):
             self.assertEqual(len({entry.casefold().strip() for entry in col}), count)
         with tempfile.TemporaryDirectory() as tmp, patch.object(render_store, "DB_FILE", Path(tmp)/"test.db"):
-            draws = [render_store.draw_holiday(55, count) for _ in range(count)]
+            self.assertFalse(any(title.startswith("*") for title, _ in greetings.HOLIDAYS))
+            with patch.object(render_store.random, "random", return_value=0):
+                draws = [render_store.draw_holiday(55, count, featured=greetings.FEATURED)
+                         for _ in range(count)]
+            self.assertEqual(set(draws[:len(greetings.FEATURED)]), greetings.FEATURED)
             self.assertEqual(set(draws), set(range(count)))
             self.assertNotEqual(draws[-1], render_store.draw_holiday(55, count))
             self.assertEqual({render_store.draw_holiday(66, 3) for _ in range(3)}, {0, 1, 2})

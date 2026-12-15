@@ -115,7 +115,7 @@ def preferences(user_id: int, kind: str, *, last=None, toggle=None):
         db.close()
 
 
-def draw_holiday(user_id: int, size: int, avoid=None) -> int:
+def draw_holiday(user_id: int, size: int, avoid=None, *, featured=()) -> int:
     """Draw without replacement, even after a restart or an expansion of the deck."""
     db = _connect()
     try:
@@ -132,6 +132,11 @@ def draw_holiday(user_id: int, size: int, avoid=None) -> int:
             if not remaining:
                 remaining = list(range(size))
             candidates = [i for i in remaining if i not in (last, avoid)]
+            if featured and candidates:
+                # Give the curated set half the draws while both pools have cards.
+                curated = random.random() < .5
+                pool = [i for i in candidates if (i in featured) == curated]
+                candidates = pool or candidates
             chosen = random.choice(candidates or remaining)
             remaining.remove(chosen)
             db.execute("INSERT OR REPLACE INTO holiday_decks VALUES (?, ?, ?, ?)",

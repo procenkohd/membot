@@ -12,3 +12,13 @@ MobileNetV2 ImageNet-1K из [OpenCV Zoo](https://github.com/opencv/opencv_zoo/t
 обновления с GitHub без ключей API, дополнительных установщиков и скачивания
 весов при первом запросе. Изображения обрабатываются на хосте бота.
 Распознаются только грубые предметные темы; эмоции и смысл сцены не определяются.
+
+## Удаление фона в открытках
+
+Компактная [U²-Net-P, Xuebin Qin et al.](https://github.com/xuebinqin/U-2-Net)
+в формате [ONNX из rembg](https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx).
+Файл `u2netp.onnx` поставляется без изменений, Apache 2.0 (см. LICENSE).
+SHA-256 `309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8`.
+
+OpenCV DNN получает уменьшенную копию 160 × 160. Используем общий выход 1959,
+затем масштабируем маску на исходное фото. Обработка выполняется на сервере бота.
