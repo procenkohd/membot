@@ -20,7 +20,6 @@
 import asyncio
 import logging
 import os
-import re
 import uuid
 
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
@@ -47,6 +46,7 @@ from memegen import (
     make_meme,
 )
 import stats
+import studio
 import usage_stats
 import submission_queue
 import chatflow
@@ -108,7 +108,7 @@ class SubscriptionGateMiddleware(BaseMiddleware):
     async def __call__(self, handler, event, data):
         if (isinstance(event, Message) and event.from_user
                 and event.from_user.id == ADMIN_ID
-                and (event.text or "").split(" ")[0].split("@")[0] == "/stats"):
+                and (event.text or "").split(" ")[0].split("@")[0] in ("/stats", "/feedback")):
             return await handler(event, data)
         if isinstance(event, CallbackQuery) and event.data == "check_sub":
             return await handler(event, data)
@@ -155,7 +155,7 @@ BTN_EDIT_TEXT = "✏️ Изменить текст"
 
 main_kb = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text=BTN_CUSTOM_MEME)],
+        [KeyboardButton(text=BTN_CUSTOM_MEME), KeyboardButton(text=studio.BUTTON)],
         [KeyboardButton(text=BTN_CHAT)],
         [KeyboardButton(text=BTN_PACKS), KeyboardButton(text=BTN_SUBMIT)],
         [KeyboardButton(text=BTN_ADD_PHRASE)],
@@ -251,7 +251,8 @@ def try_again_kb(render_id: str, submitted: bool = False) -> InlineKeyboardMarku
     )
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=BTN_EDIT_TEXT, callback_data=f"mtext:{render_id}")],
+            [InlineKeyboardButton(text=BTN_EDIT_TEXT, callback_data=f"mtext:{render_id}"),
+             studio.button("🫠 Всратизировать", f"worse:{render_id}")],
             [InlineKeyboardButton(text=BTN_ANOTHER_CAPTION,
                                   callback_data=f"reroll:{ALL}:{render_id}"),
              submit_btn],
@@ -260,7 +261,8 @@ def try_again_kb(render_id: str, submitted: bool = False) -> InlineKeyboardMarku
              InlineKeyboardButton(text=BTN_HARDER,
                                   callback_data=f"reroll:{HARD}:{render_id}")],
             [InlineKeyboardButton(text=BTN_SMARTER,
-                                  callback_data=f"reroll:{INTELLECTUAL}:{render_id}")],
+                                  callback_data=f"reroll:{INTELLECTUAL}:{render_id}"),
+             studio.button("👎 Не смешно", f"unfunny:{render_id}")],
             [InlineKeyboardButton(text=BTN_REPIC, callback_data=f"repic:{render_id}"),
              stickers.sticker_btn()],
         ]
@@ -274,7 +276,8 @@ def submit_this_kb(render_id: str, submitted: bool = False) -> InlineKeyboardMar
         else InlineKeyboardButton(text=BTN_SUBMIT_THIS, callback_data=f"submit_custom:{render_id}")
     )
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=BTN_EDIT_TEXT, callback_data=f"mtext:{render_id}")],
+        [InlineKeyboardButton(text=BTN_EDIT_TEXT, callback_data=f"mtext:{render_id}"),
+         studio.button("🫠 Всратизировать", f"worse:{render_id}")],
         [InlineKeyboardButton(text=BTN_ANOTHER_CAPTION, callback_data=f"reroll:{ALL}:{render_id}")],
         [submit_btn],
         [InlineKeyboardButton(text=BTN_REPIC, callback_data=f"repic:{render_id}"),
@@ -357,12 +360,6 @@ async def notify_admin_phrase_submission(bot: Bot, sub_id: str, text: str) -> No
         logger.exception("Failed to notify admin about phrase submission")
 
 
-def _phrase_key(text: str) -> str:
-    """Форма для сравнения фраз: регистр, ё/е, пунктуация и пробелы не различаются."""
-    s = text.casefold().replace("ё", "е")
-    return " ".join(re.sub(r"[\W_]+", " ", s).split())
-
-
 def validate_text(text: str, limit: int, label: str = "текст") -> str | None:
     """Возвращает понятную ошибку вместо сиротской заявки или сломанного рендера."""
     if not text.strip():
@@ -378,25 +375,6 @@ def moderation_error(require_channel: bool = False) -> str | None:
     if require_channel and not POST_CHANNEL_ID:
         return "канал для публикации пока не настроен"
     return None
-
-
-async def offer_custom_text_as_phrase(bot: Bot, text: str, chat_id: int) -> None:
-    """Текст, который человек придумал для своего мема, отправляем админу на
-    модерацию как кандидата в общую базу — база так пополняется живыми фразами
-    сама. Именно на модерацию, а не сразу в базу: иначе это та же дыра, из-за
-    которой кнопку «Добавить фразу» в своё время закрыли проверкой."""
-    if not ADMIN_ID or not text:
-        return
-    key = _phrase_key(text)
-    if not key or phrase_queue.has_pending(text):
-        return
-    if any(_phrase_key(p) == key for p in load_phrases()):
-        return
-    try:
-        sub_id = phrase_queue.add_submission(text, chat_id)
-        await notify_admin_phrase_submission(bot, sub_id, f"(из своего мема) {text}")
-    except Exception:
-        logger.exception("Failed to queue custom meme text as phrase")
 
 
 class MemeStates(StatesGroup):
@@ -417,11 +395,21 @@ class AdminStates(StatesGroup):
     editing_text = State()            # ждём от админа новый текст для заявки
 
 
+START_TEXT = (
+    "кидай фотку — подпись придумаю сам.\n"
+    "уже придумал? напиши её прямо под фото. одна строка — снизу, две — сверху и снизу.\n\n"
+    "перешли чьё-нибудь сообщение — увековечим цитату.\n"
+    "открытки, новости и прочая хрень — в «🎨 Ещё форматы»."
+)
+
+
 def build_help_text() -> str:
     count = stats.monthly_active_count()
     users_line = f"\nботом пользуются ~{count} человек в этом месяце\n" if count >= 5 else ""
     return (
-        "скинь фото просто так (без кнопок) — получишь случайный мем со случайной надписью.\n"
+        f"{START_TEXT}\n"
+        "в «Ещё форматы» есть и шуточные документы. «🫠 Всратизировать» портит копию картинки в четыре захода.\n"
+        "«👎 Не смешно» — один голос против случайной фразы. свои подписи админу автоматически не уходят.\n"
         f"{users_line}\n"
         "кнопки:\n"
         f"{BTN_ADD_PHRASE} — добавить свою фразу в общую базу\n"
@@ -445,13 +433,45 @@ def build_help_text() -> str:
 
 # ---------- старт и помощь ----------
 
-@dp.message(CommandStart())
+dp.message.register(studio.forwarded, StateFilter(None), F.forward_origin, F.text, F.chat.type == "private")
+
+
+@dp.message(F.text, ~F.forward_origin, CommandStart())
 async def cmd_start(message: Message, state: FSMContext) -> None:
     await reset_state(state)
-    await message.answer(build_help_text(), reply_markup=main_kb)
+    await message.answer(START_TEXT, reply_markup=main_kb)
 
 
-@dp.message(Command("stats"))
+@dp.message(F.text, ~F.forward_origin, Command("feedback"))
+async def cmd_feedback(message: Message) -> None:
+    if not ADMIN_ID or message.from_user.id != ADMIN_ID or message.chat.type != "private":
+        await message.answer("отчёт доступен только администратору в личке")
+        return
+    try:
+        report = await asyncio.to_thread(usage_stats.dislike_report, load_phrases())
+    except Exception:
+        logger.exception("Could not read feedback")
+        report = "не получилось прочитать оценки, попробуй позже"
+    await message.answer(report)
+
+
+@dp.callback_query(F.data.startswith("unfunny:"))
+async def unfunny(callback: CallbackQuery, state: FSMContext) -> None:
+    entry = await find_render(callback, state, callback.data.split(":", 1)[1])
+    spec = (entry or {}).get("spec", {})
+    if spec.get("kind") != "random" or not spec.get("phrase"):
+        await callback.answer("не нашёл эту случайную подпись")
+        return
+    try:
+        added = await asyncio.to_thread(usage_stats.dislike, callback.from_user.id, spec["phrase"])
+    except Exception:
+        logger.exception("Could not save feedback")
+        await callback.answer("не удалось сохранить голос, попробуй позже")
+        return
+    await callback.answer("записал. тоже не смеюсь" if added else "этот голос уже учёл")
+
+
+@dp.message(F.text, ~F.forward_origin, Command("stats"))
 async def cmd_stats(message: Message) -> None:
     if not ADMIN_ID or message.from_user.id != ADMIN_ID or message.chat.type != "private":
         await message.answer("статистика доступна только администратору в личке")
@@ -467,13 +487,13 @@ async def cmd_stats(message: Message) -> None:
         await message.answer("не получилось прочитать статистику, попробуй позже")
 
 
-@dp.message(Command("help"))
+@dp.message(F.text, ~F.forward_origin, Command("help"))
 @dp.message(F.text == BTN_HELP)
 async def cmd_help(message: Message) -> None:
     await message.answer(build_help_text(), reply_markup=main_kb)
 
 
-@dp.message(Command("reset"))
+@dp.message(F.text, ~F.forward_origin, Command("reset"))
 async def cmd_reset(message: Message) -> None:
     from phrasebank import _load_state, _save_state
     state = _load_state()
@@ -510,7 +530,7 @@ async def add_phrase_start(message: Message, state: FSMContext) -> None:
     )
 
 
-@dp.message(Command("add"))
+@dp.message(F.text, ~F.forward_origin, Command("add"))
 async def cmd_add(message: Message, bot: Bot) -> None:
     error = moderation_error()
     if error:
@@ -730,17 +750,21 @@ async def render_image(renderer, *args, **kwargs):
 async def custom_meme_start(message: Message, state: FSMContext) -> None:
     await state.set_state(MemeStates.waiting_custom_photo)
     await message.answer(
-        "здесь текст на мем придумываешь ты сам — пришли фото, а потом свой текст к нему.\n\n"
+        "пришли фото с подписью. одна строка — снизу, две — сверху и снизу.\n"
+        "для демотиватора или отдельного ввода текста пришли фото без подписи.\n\n"
         "если нужен рандомный мем со случайной надписью — жми «✖️ Отмена» "
         "и просто скинь фото без этой кнопки, мем придёт сразу.",
         reply_markup=cancel_kb,
     )
 
 
-@dp.message(MemeStates.waiting_custom_photo, F.photo)
-async def custom_meme_got_photo(message: Message, state: FSMContext) -> None:
-    photo = message.photo[-1]
-    await state.update_data(custom_photo_file_id=photo.file_id)
+@dp.message(MemeStates.waiting_custom_photo, F.photo | F.document.mime_type.startswith("image/"))
+async def custom_meme_got_photo(message: Message, state: FSMContext, bot: Bot) -> None:
+    photo = message.photo[-1] if message.photo else message.document
+    if (message.caption or "").strip():
+        await send_custom(message, state, bot, {"custom_photo_file_id": photo.file_id}, message.caption.strip())
+        return
+    await state.update_data(custom_photo_file_id=photo.file_id, custom_format="meme", custom_font_id=None)
     await state.set_state(MemeStates.waiting_custom_format)
     await message.answer("фото принял. какой формат нужен?", reply_markup=custom_format_kb())
 
@@ -790,14 +814,17 @@ async def custom_font_chosen(callback: CallbackQuery, state: FSMContext) -> None
 @dp.message(MemeStates.waiting_custom_text, F.text)
 @dp.message(MemeStates.waiting_custom_font, F.text)
 async def custom_meme_got_text(message: Message, state: FSMContext, bot: Bot) -> None:
-    data = await state.get_data()
+    await send_custom(message, state, bot, await state.get_data(), message.text.strip())
+
+
+async def send_custom(message: Message, state: FSMContext, bot: Bot,
+                      data: dict, text: str, *, quick: bool = False) -> None:
     file_id = data.get("custom_photo_file_id")
     if not file_id:
         await reset_state(state)
         await message.answer("что-то потерялось, давай заново", reply_markup=main_kb)
         return
 
-    text = message.text.strip()
     error = validate_text(text, MAX_MEME_TEXT)
     if error:
         await message.answer(error)
@@ -805,11 +832,10 @@ async def custom_meme_got_text(message: Message, state: FSMContext, bot: Bot) ->
     fmt = data.get("custom_format", "meme")
     top, bottom = parse_user_caption(text)
 
-    file = await bot.get_file(file_id)
-    file_bytes = await bot.download_file(file.file_path)
-    image_bytes = file_bytes.read()
-
     try:
+        file = await bot.get_file(file_id)
+        file_bytes = await bot.download_file(file.file_path)
+        image_bytes = file_bytes.read()
         if fmt == "demotivator":
             if top:
                 caption, subtitle = top, bottom
@@ -826,13 +852,15 @@ async def custom_meme_got_text(message: Message, state: FSMContext, bot: Bot) ->
         await reset_state(state)
         return
 
-    await state.set_state(None)
+    if not quick:
+        await reset_state(state)
     render_id = new_render_id()
     sent = await message.answer_photo(
         BufferedInputFile(meme_buf.read(), filename="meme.jpg"),
         caption=await ui.bot_caption(bot),
     )
-    await message.answer("можно кидать следующее фото", reply_markup=main_kb)
+    if not quick:
+        await message.answer("можно кидать следующее фото", reply_markup=main_kb)
     entry = {
         "source_file_id": file_id,
         "rendered_file_id": sent.photo[-1].file_id,
@@ -842,12 +870,6 @@ async def custom_meme_got_text(message: Message, state: FSMContext, bot: Bot) ->
     }
     await persist_render(state, render_id, entry, message.chat.id, message.from_user.id)
     await sent.edit_reply_markup(reply_markup=submit_this_kb(render_id))
-
-    # Файл общей базы — одна фраза на строку. Enter конвертируем во
-    # внутренний разделитель только при отправке на модерацию.
-    bank_text = f"{top}|{bottom}" if top else bottom
-    await offer_custom_text_as_phrase(bot, bank_text, message.chat.id)
-
 
 # ---------- та же надпись на другой картинке ----------
 
@@ -926,43 +948,24 @@ async def repic_photo(message: Message, state: FSMContext, bot: Bot) -> None:
 
 @dp.message(StateFilter(None), F.photo)
 async def handle_photo(message: Message, state: FSMContext, bot: Bot) -> None:
-    photo = message.photo[-1]
-    file = await bot.get_file(photo.file_id)
-    file_bytes = await bot.download_file(file.file_path)
-    image_bytes = file_bytes.read()
-
-    phrase = await choose_caption(image_bytes, message.chat.id, message.from_user.id)
-    top, bottom = parse_phrase(phrase)
-
-    try:
-        meme_buf = await render_image(make_meme, image_bytes, top, bottom or "")
-    except Exception:
-        logger.exception("Failed to render meme")
-        await message.answer("что-то пошло не так при генерации, но это тоже часть постиронии")
-        return
-
-    render_id = new_render_id()
-    sent = await message.answer_photo(
-        BufferedInputFile(meme_buf.read(), filename="meme.jpg"),
-        caption=await ui.bot_caption(bot),
-    )
-    entry = random_render_entry(photo.file_id, sent.photo[-1].file_id, phrase, layout=meme_buf.layout)
-    await persist_render(state, render_id, entry, message.chat.id, message.from_user.id)
-    await sent.edit_reply_markup(reply_markup=try_again_kb(render_id))
+    await handle_image(message, state, bot, message.photo[-1].file_id)
 
 
 @dp.message(StateFilter(None), F.document & F.document.mime_type.startswith("image/"))
 async def handle_document_photo(message: Message, state: FSMContext, bot: Bot) -> None:
-    # если фото прислали "файлом", без сжатия
-    doc = message.document
-    file = await bot.get_file(doc.file_id)
-    file_bytes = await bot.download_file(file.file_path)
-    image_bytes = file_bytes.read()
+    await handle_image(message, state, bot, message.document.file_id)
 
-    phrase = await choose_caption(image_bytes, message.chat.id, message.from_user.id)
-    top, bottom = parse_phrase(phrase)
 
+async def handle_image(message: Message, state: FSMContext, bot: Bot, file_id: str) -> None:
+    text = (getattr(message, "caption", None) or "").strip()
+    if text:
+        await send_custom(message, state, bot, {"custom_photo_file_id": file_id}, text, quick=True)
+        return
     try:
+        file = await bot.get_file(file_id)
+        image_bytes = (await bot.download_file(file.file_path)).read()
+        phrase = await choose_caption(image_bytes, message.chat.id, message.from_user.id)
+        top, bottom = parse_phrase(phrase)
         meme_buf = await render_image(make_meme, image_bytes, top, bottom or "")
     except Exception:
         logger.exception("Failed to render meme")
@@ -974,7 +977,7 @@ async def handle_document_photo(message: Message, state: FSMContext, bot: Bot) -
         BufferedInputFile(meme_buf.read(), filename="meme.jpg"),
         caption=await ui.bot_caption(bot),
     )
-    entry = random_render_entry(doc.file_id, sent.photo[-1].file_id, phrase, layout=meme_buf.layout)
+    entry = random_render_entry(file_id, sent.photo[-1].file_id, phrase, layout=meme_buf.layout)
     await persist_render(state, render_id, entry, message.chat.id, message.from_user.id)
     await sent.edit_reply_markup(reply_markup=try_again_kb(render_id))
 
@@ -1092,7 +1095,7 @@ async def submit_custom(callback: CallbackQuery, state: FSMContext) -> None:
     await state.update_data(
         submit_photo_file_id=rendered_file_id,
         submit_render_id=render_id,
-        submit_kind="custom",
+        submit_kind=entry.get("spec", {}).get("kind", "custom"),
         submit_message_id=callback.message.message_id,
     )
     await state.set_state(MemeStates.waiting_submit_text)
@@ -1134,7 +1137,7 @@ async def check_sub(callback: CallbackQuery, bot: Bot) -> None:
             logger.exception("Failed to track stats")
         await callback.answer("подписка подтверждена!")
         await callback.message.answer(
-            "отлично, теперь можно пользоваться ботом:",
+            START_TEXT,
             reply_markup=main_kb,
         )
     else:
@@ -1182,10 +1185,14 @@ async def submit_got_text(message: Message, state: FSMContext, bot: Bot) -> None
     render_id = data.get("submit_render_id")
     source_message_id = data.get("submit_message_id")
     if render_id and source_message_id:
-        kb = (try_again_kb(render_id, submitted=True)
-              if data.get("submit_kind") == "random"
-              else submit_this_kb(render_id, submitted=True))
         try:
+            kind = data.get("submit_kind")
+            if kind in studio.MODES:
+                entry = render_store.get(render_id, message.chat.id, message.from_user.id)
+                kb = studio.result_kb(render_id, entry["spec"], submitted=True) if entry else None
+            else:
+                build_keyboard = try_again_kb if kind == "random" else submit_this_kb
+                kb = build_keyboard(render_id, submitted=True)
             await bot.edit_message_reply_markup(
                 chat_id=message.chat.id, message_id=source_message_id, reply_markup=kb)
         except Exception:
@@ -1354,6 +1361,9 @@ async def reject_phrase_submission(callback: CallbackQuery) -> None:
         await callback.message.edit_text(callback.message.text + "\n\n❌ ОТКЛОНЕНО")
     except Exception:
         pass
+
+
+studio.register(dp, main_kb, reset_state, render_image, find_render)
 
 
 async def main() -> None:

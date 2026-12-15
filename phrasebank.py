@@ -7,6 +7,8 @@
 import hashlib
 import json
 import random
+import re
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional
 
@@ -106,6 +108,12 @@ def _pool_signature(phrases: List[str]) -> str:
     return hashlib.sha256(payload).hexdigest()[:16]
 
 
+@lru_cache(maxsize=16384)
+def _opening(phrase: str) -> tuple:
+    words = re.findall(r"\w+", phrase.casefold().replace("ё", "е"))
+    return tuple(words[:3]) if len(words) >= 4 else ()
+
+
 def get_random_phrase(chat_id: int, category: str = ALL, *,
                       preferred_topics=(), exclude=()) -> str:
     """
@@ -149,6 +157,13 @@ def get_random_phrase(chat_id: int, category: str = ALL, *,
         deck = available.copy()
         random.shuffle(deck)
         available = deck.copy()
+
+    # Не ставим подряд вариации одного шаблона на том же фото.
+    # Остаток колоды не теряется, даже когда все начала совпадают.
+    if excluded:
+        used = {_opening(p) for p in excluded} - {()}
+        if used:
+            available = [i for i in available if _opening(phrases[i]) not in used] or available
 
     preferred = []
     if preferred_topics:

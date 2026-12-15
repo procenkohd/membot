@@ -199,13 +199,13 @@ class EditorFlowTests(unittest.IsolatedAsyncioTestCase):
         await self.state.set_data({"custom_photo_file_id": "original", "custom_format": "meme"})
         self.message.text = "верх\nниз"
         with patch.object(bot, "persist_render", new_callable=AsyncMock) as persist, \
-                patch.object(bot, "offer_custom_text_as_phrase", new_callable=AsyncMock) as offer, \
+                patch.object(bot.phrase_queue, "add_submission") as offer, \
                 patch.object(bot.ui, "bot_caption", new_callable=AsyncMock, return_value="бот"):
             await bot.custom_meme_got_text(self.message, self.state, self.telegram)
         entry = persist.call_args.args[2]
         self.assertEqual(entry["source_file_id"], "original")
         self.assertEqual(entry["spec"]["layout"], {"fmt": "meme", "top": "верх", "bottom": "низ"})
-        self.assertEqual(offer.call_args.args[1], "верх|низ")
+        offer.assert_not_called()
 
     async def test_stats_are_private_and_admin_only(self):
         with patch.object(bot, "ADMIN_ID", 99), patch.object(usage_stats, "report") as report:

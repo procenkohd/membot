@@ -1,5 +1,7 @@
 """Daily feature counters. No photos, message text or Telegram file IDs."""
+import hashlib
 import logging
+from contextlib import closing
 import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -19,6 +21,8 @@ LABELS = {
     "reroll:all": "Другая подпись", "reroll:absurd": "Абсурднее",
     "reroll:hard": "Жёстче", "reroll:intellectual": "Интеллектуальнее",
     "chat": "Готовая переписка", "sticker": "Добавление стикера",
+    "quote": "Цитата", "news": "Пародийная новость", "card": "Открытка",
+    "document": "Шуточный документ", "degrade": "Всратизация",
     "pack": "Создание стикерпака",
     "phrase": "Фраза на модерацию", "submission": "Заявка в канал",
     "reroll:general": "Обычная подпись (старая кнопка)",
@@ -85,3 +89,32 @@ def report(days: int = 30) -> str:
         lines.append("Успешных действий пока нет.")
     lines.append("\nОдин человек может пользоваться несколькими функциями. Старые данные не восстановлены.")
     return "\n".join(lines)
+
+
+def _phrase_hash(phrase: str) -> bytes:
+    return hashlib.sha256(phrase.encode("utf-8")).digest()
+
+
+def _feedback_table(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS dislikes (
+        phrase_hash BLOB, user_id INTEGER, PRIMARY KEY (phrase_hash, user_id)
+    )""")
+
+
+def dislike(user_id: int, phrase: str) -> bool:
+    with closing(_connect()) as db, db:
+        _feedback_table(db)
+        return bool(db.execute("INSERT OR IGNORE INTO dislikes VALUES (?, ?)",
+                               (_phrase_hash(phrase), user_id)).rowcount)
+
+
+def dislike_report(phrases) -> str:
+    with closing(_connect()) as db, db:
+        _feedback_table(db)
+        rows = db.execute("""SELECT phrase_hash, count(*) FROM dislikes
+                             GROUP BY phrase_hash ORDER BY count(*) DESC, phrase_hash""").fetchall()
+    bank = {_phrase_hash(p): p for p in phrases}
+    lines = [f"{n} · {bank[key][:160].replace('|', ' / ')}" for key, n in rows if key in bank]
+    if not lines:
+        return "Пока нет оценок для фраз из текущей базы."
+    return "«Не смешно» за всё время · разных людей на фразу\n\n" + "\n\n".join(lines[:10])

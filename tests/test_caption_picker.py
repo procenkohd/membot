@@ -77,6 +77,15 @@ class CaptionPickerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(chosen[0], self.phrases[0])
         self.assertEqual(len(set(chosen)), 3)
 
+    async def test_similar_openings_are_deferred_but_stay_available(self):
+        self.phrases = ["другой вариант", "аноним, у тебя ремонт", "Аноним! у тебя|бессонница"]
+        with patch.object(phrasebank.random, "shuffle"):
+            first = phrasebank.get_random_phrase(1)
+            second = phrasebank.get_random_phrase(1, exclude=[first])
+            third = phrasebank.get_random_phrase(1, exclude=[first, second])
+        self.assertEqual(second, "другой вариант")
+        self.assertEqual({first, second, third}, set(self.phrases))
+
     async def test_old_render_phrase_is_not_repeated(self):
         with patch.object(photo_topics, "analyze_topics", return_value=["cat"]):
             phrase = await caption_picker.choose_caption(
