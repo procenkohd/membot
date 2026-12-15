@@ -18,17 +18,19 @@ cancel_kb = ReplyKeyboardMarkup(
 )
 
 
-_BOT_CAPTION: str | None = None
+SHARE_MODES = frozenset({"custom", "random", "news", "quote", "card", "document", "degrade", "chat", "pack"})
+_BOT_USERNAME: str | None = None
 
 
-async def bot_caption(bot: Bot) -> str:
-    """Подпись под результатом без захардкоженного username бота."""
-    global _BOT_CAPTION
-    if _BOT_CAPTION is None:
+async def bot_caption(bot: Bot, mode: str) -> str:
+    """HTML link in the message caption, with no user or image id in the URL."""
+    global _BOT_USERNAME
+    if mode not in SHARE_MODES:
+        raise ValueError(mode)
+    if not _BOT_USERNAME:
         try:
-            username = (await bot.get_me()).username
+            _BOT_USERNAME = (await bot.get_me()).username
         except Exception:
-            return "мем-машина без вкуса и совести"
-        suffix = f": @{username}" if username else ""
-        _BOT_CAPTION = f"мем-машина без вкуса и совести{suffix}"
-    return _BOT_CAPTION
+            pass
+    username = _BOT_USERNAME or "randomem_bot"
+    return f'<a href="https://t.me/{username}?start=make_{mode}">Сделано в Никеланджело</a>'

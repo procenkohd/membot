@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from html import escape
 import json
 import usage_stats
 import random
@@ -318,10 +319,10 @@ async def _report(message: Message, user_id: int, pack: dict, err: Optional[str]
         if sid:
             await state.update_data(stk_last=sid)
             kb = emoji_kb()
+    link = await ui.bot_caption(bot or message.bot, "pack")
     await message.answer(
-        f"готово, стикер в паке «{pack['title']}» ({count}/{PACK_LIMIT}), эмодзи {DEFAULT_EMOJI}\n"
-        f"{pack_link(pack['name'])}",
-        reply_markup=kb)
+        f"готово, стикер в паке «{escape(pack['title'])}» ({count}/{PACK_LIMIT}), эмодзи {DEFAULT_EMOJI}\n"
+        f"{pack_link(pack['name'])}\n{link}", parse_mode="HTML", reply_markup=kb)
 
 
 @router.callback_query(F.data.startswith("stk:to:"))
@@ -385,8 +386,8 @@ async def got_title(message: Message, state: FSMContext, bot: Bot) -> None:
         await state.update_data(stk_last=sid)
         kb = emoji_kb()
     await message.answer(
-        f"пак «{title}» готов, стикер внутри с эмодзи {DEFAULT_EMOJI}\n{pack_link(name)}\n\n"
-        f"дальше кнопка «{BTN_TO_STICKERS}» под мемами будет класть сюда",
+        f"пак «{escape(title)}» готов, стикер внутри с эмодзи {DEFAULT_EMOJI}\n{pack_link(name)}\n\n"
+        f"дальше кнопка «{BTN_TO_STICKERS}» под мемами будет класть сюда\n{await ui.bot_caption(bot, 'pack')}", parse_mode="HTML",
         reply_markup=kb)
 
 
@@ -417,8 +418,8 @@ async def dump_photo(message: Message, state: FSMContext, bot: Bot) -> None:
             return
         sid = await last_sticker_id(bot, name)
         await state.update_data(stk_pending_title=None, stk_pack=name, stk_last=sid)
-        await message.answer(f"пак «{title}» создан, эмодзи {DEFAULT_EMOJI}\n{pack_link(name)}",
-                             reply_markup=emoji_kb() if sid else None)
+        await message.answer(f"пак «{escape(title)}» создан, эмодзи {DEFAULT_EMOJI}\n{pack_link(name)}\n"
+                             f"{await ui.bot_caption(bot, 'pack')}", parse_mode="HTML", reply_markup=emoji_kb() if sid else None)
         await message.answer(
             f"можно кидать ещё картинки, а «{ui.BTN_CANCEL}» вернёт к обычным мемам",
             reply_markup=ui.cancel_kb)
@@ -435,7 +436,11 @@ async def dump_photo(message: Message, state: FSMContext, bot: Bot) -> None:
 
 @router.message(F.text == BTN_PACKS)
 async def my_packs(message: Message) -> None:
-    packs = user_packs(message.from_user.id)
+    await show_packs(message, message.from_user.id)
+
+
+async def show_packs(message: Message, uid: int) -> None:
+    packs = user_packs(uid)
     if not packs:
         await message.answer(
             "паков пока нет, завести можно двумя путями\n\n"

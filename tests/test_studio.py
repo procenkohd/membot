@@ -14,6 +14,8 @@ from PIL import Image
 _DATA = tempfile.TemporaryDirectory()
 os.environ.setdefault("DATA_DIR", _DATA.name)
 import bot
+import greetings
+import news_leads
 import render_store
 import studio
 import studio_render as art
@@ -41,7 +43,7 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
 
         async def offline(api, method, **kwargs):
             self.requests.append(method)
-            if method.__api_method__ == "sendPhoto":
+            if method.__api_method__ in ("sendPhoto", "editMessageMedia"):
                 photo = [{**self.photo[0], "file_id": f"result-{self.n}"}]
                 return Message.model_validate({**self.base, "photo": photo}, context={"bot": api})
             if method.__api_method__ == "getFile":
@@ -54,7 +56,7 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
             (bot.dp.fsm, "storage", MemoryStorage()),
             (bot, "SUBSCRIPTION_CHANNEL_ID", ""),
             (bot.stats, "track", lambda _: None),
-            (bot.ui, "_BOT_CAPTION", "бот"),
+            (bot.ui, "_BOT_USERNAME", "randomem_bot"),
             (bot, "ADMIN_ID", 99),
             (bot, "POST_CHANNEL_ID", "@example"),
             (usage_stats, "DB_FILE", Path(tmp.name) / "usage.sqlite3"),
@@ -82,7 +84,10 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         await self.send(click=next(d for d in self.buttons() if d.endswith(":" + value)))
 
     def result(self, prefix="submit_custom:"):
-        return next(d for d in self.buttons("editMessageReplyMarkup") if d.startswith(prefix))
+        result = next(r for r in reversed(self.requests)
+                      if r.__api_method__ in ("editMessageReplyMarkup", "editMessageMedia"))
+        return next(b.callback_data for row in result.reply_markup.inline_keyboard
+                    for b in row if b.callback_data.startswith(prefix))
 
     def entry(self, prefix="submit_custom:"):
         return render_store.get(self.result(prefix).split(":")[-1], 717, 717)
@@ -98,22 +103,23 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
             await self.pick("1")
             await self.send("/add hello", forward_origin={
                 "type": "hidden_user", "sender_user_name": "А", "date": 100})
-            await self.pick("skip")
             self.assertEqual(self.entry()["spec"]["text"], "/add hello")
             queue.assert_not_called()
 
     async def test_forwarded_quote_skip_author_style_and_stale_menu(self):
         await self.send("пошёл лежать", forward_origin={
             "type": "hidden_user", "sender_user_name": "Скрытое имя", "date": 100})
+        self.assertEqual(self.entry()["spec"], {
+            "kind": "quote", "text": "пошёл лежать", "style": 0, "author": ""})
+        await self.send(click=self.result("style:"))
+        self.assertEqual(self.entry()["spec"]["style"], 1)
+        self.assertEqual(self.latest("editMessageMedia").message_id, 1)
+        self.assertEqual(len([r for r in self.requests if r.__api_method__ == "sendPhoto"]), 1)
+        await self.send(click=self.result("author:"))
         old = self.buttons()[0]
-        await self.pick("1")
+        await self.pick("skip")
         await self.send(click=old)
         self.assertTrue(self.latest("answerCallbackQuery").show_alert)
-        await self.pick("skip")
-        self.assertEqual(self.entry()["spec"], {
-            "kind": "quote", "text": "пошёл лежать", "style": 1, "author": ""})
-        await self.send(click=self.result("style:"))
-        self.assertEqual(self.entry()["spec"]["style"], 2)
 
     async def test_typed_quote_and_cancel(self):
         await self.send(studio.BUTTON)
@@ -126,6 +132,7 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         await self.send("я" * 351)
         self.assertIn("350", self.latest("sendMessage").text)
         await self.send("встаю")
+        await self.send(click=self.result("author:"))
         await self.send("Артём")
         self.assertEqual(self.entry()["spec"]["author"], "Артём")
 
@@ -200,15 +207,333 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("кот", usage_stats.dislike_report(["другая фраза"]))
 
 
+    async def test_quick_quote_grid_navigation_favorites_and_edit(self):
+        await self.send("🏛 Цитата")
+        await self.send("кот уже тут")
+        original = self.entry()
+        await self.send(click=self.result("grid:"))
+        self.assertIn("1/4", self.latest("editMessageMedia").media.caption)
+        await self.send(click=self.result("grid:"))
+        grid = self.latest("editMessageMedia")
+        self.assertIn("2/4", grid.media.caption)
+        pick = next(b.callback_data for row in grid.reply_markup.inline_keyboard
+                    for b in row if b.text == "9")
+        await self.send(click=pick)
+        self.assertEqual(self.entry()["spec"]["style"], 8)
+        self.assertNotEqual(self.entry()["rendered_file_id"], original["rendered_file_id"])
+        await self.send(click=self.result("star:"))
+        self.assertEqual(render_store.preferences(717, "quote"), (8, [8]))
+        self.assertEqual(render_store.preferences(999, "quote"), (None, []))
+        await self.send(click=self.result("author:"))
+        await self.send("Васька")
+        await self.send(click=self.result("stext:"))
+        await self.send("уйду")
+        spec = self.entry()["spec"]
+        self.assertEqual((spec["text"], spec["author"], spec["style"]), ("уйду", "Васька", 8))
+        await self.send(click=self.result("prev:"))
+        self.assertEqual(self.entry()["spec"]["style"], 7)
+        await self.send(studio.FAVORITES)
+        await self.pick("8")
+        await self.send("новая цитата")
+        self.assertEqual(self.entry()["spec"]["style"], 8)
+        self.assertEqual(self.entry()["spec"]["author"], "")
+        await self.send(click=self.result("star:"))
+        self.assertEqual(render_store.preferences(717, "quote"), (8, []))
+        await self.send("🏛 Цитата")
+        await self.send("перезапуск")
+        self.assertEqual(self.entry()["spec"]["style"], 8)
+
+    async def test_card_edit_preserves_occasion_and_photo(self):
+        await self.send("🌹 Открытка")
+        await self.pick("more")
+        await self.send(click=next(d for d in self.buttons("editMessageText") if d.endswith(":18")))
+        await self.send(photo=self.photo)
+        await self.send(click=self.result("prev:"))
+        spec = self.entry()["spec"]
+        self.assertEqual(spec["style"], len(art.BACKGROUNDS)-1)
+        self.assertEqual((spec["text"], spec["wish"]), art.CARDS[18][1:])
+        self.assertEqual(spec["photo"], "src")
+        await self.send(click=self.result("spin:"))
+        self.assertNotEqual(self.entry()["spec"]["style"], spec["style"])
+        await self.send(click=self.result("sphoto:"))
+        await self.pick("skip")
+        self.assertNotIn("photo", self.entry()["spec"])
+        await self.send(click=self.result("stext:"))
+        await self.send("С пятницей!\nСпи")
+        self.assertEqual(self.entry()["spec"]["wish"], "Спи")
+
+    async def test_paper_and_document_are_independent(self):
+        await self.send("📜 Документ")
+        await self.pick("more")
+        await self.send(click=next(d for d in self.buttons("editMessageText") if d.endswith(":11")))
+        await self.send("Артём")
+        await self.pick("skip")
+        await self.send(click=self.result("style:"))
+        spec = self.entry()["spec"]
+        self.assertEqual((spec["style"], spec["paper"]), (11, 1))
+        await self.send(click=self.result("stext:"))
+        await self.send("Олег")
+        self.assertEqual(self.entry()["spec"]["name"], "Олег")
+        await self.send(click=self.result("grid:"))
+        await self.send(click=self.result("pick:").rsplit(":", 1)[0]+":1")
+        self.assertEqual(self.latest("editMessageMedia").media.media, self.entry()["rendered_file_id"])
+
+    async def test_style_changed_during_submission(self):
+        await self.send("📰 Новость")
+        await self.send(photo=self.photo, caption="Пропал тапок")
+        await self.send(click=self.result())
+        await self.send(click=self.result("style:"))
+        with patch.object(bot.submission_queue, "add_submission") as submit, \
+                patch.object(bot, "notify_admin_submission", AsyncMock()):
+            await self.send("-")
+            submit.assert_not_called()
+            self.assertIn("изменилась", self.latest("sendMessage").text)
+            await self.send(click=self.result())
+            await self.send("-")
+            submit.assert_called_once_with(self.entry("style:")["rendered_file_id"], "", 717)
+            await self.send(click=self.result("star:"))
+            self.assertIn("noop", self.buttons("editMessageReplyMarkup"))
+
+    async def test_random_button_and_suggestions(self):
+        await self.send(bot.BTN_RANDOM)
+        with patch.object(bot, "choose_caption", AsyncMock(return_value="кот|отдыхает")):
+            await self.send(photo=self.photo, caption="подпись")
+        self.assertEqual(self.entry("submit_last:")["spec"]["kind"], "random")
+        await self.send(bot.BTN_SUBMIT)
+        await self.pick("phrase")
+        self.assertIn("фразы", self.latest("sendMessage").text)
+        await self.send(bot.BTN_CANCEL)
+        await self.send(bot.BTN_SUBMIT)
+        await self.pick("post")
+        self.assertIn("фото", self.latest("sendMessage").text)
+
+    async def test_unlimited_holidays_and_custom_card(self):
+        await self.send("🌹 Открытка")
+        await self.pick("daily")
+        key = self.result("daily:")
+        seen = set()
+        for i in range(6):
+            spec = self.entry()["spec"]
+            self.assertNotIn(spec["text"], seen)
+            seen.add(spec["text"])
+            await self.send(click=key)
+        self.assertEqual(self.result("daily:"), key)
+        await self.send(click=self.result("sphoto:"))
+        await self.send(photo=self.photo)
+        await self.send(click=self.result("sbg:"))
+        await self.send(photo=[dict(self.photo[0], file_id="newbg")])
+        await self.send(click=key)
+        spec = self.entry()["spec"]
+        self.assertEqual((spec["photo"], spec["background"]), ("src", "newbg"))
+        await self.send(click=self.result("grid:"))
+        await self.send(click=self.result("restore:"))
+        self.assertEqual(self.entry()["spec"], spec)
+        await self.send(click=self.result("stext:"))
+        await self.send("Новый повод\nНовая подпись")
+        self.assertNotIn("holiday", self.entry()["spec"])
+        await self.send(click=self.result("style:"))
+        self.assertNotIn("background", self.entry()["spec"])
+        self.assertEqual(self.entry()["spec"]["wish"], "Новая подпись")
+        self.assertEqual(len([r for r in self.requests if r.__api_method__ == "sendPhoto"]), 1)
+
+    async def test_three_wishes(self):
+        self.assertEqual(set(greetings.WISHES), {c[0] for c in art.CARDS})
+        await self.send("🌹 Открытка")
+        await self.pick("0")
+        await self.pick("skip")
+        wishes = set()
+        for i in range(3):
+            wishes.add(self.entry()["spec"]["wish"])
+            await self.send(click=self.result("rewish:"))
+        self.assertEqual(len(wishes), 3)
+
+    async def test_news_lead_auto_custom_skip_and_replace_photo(self):
+        await self.send("📰 Новость")
+        await self.send(photo=self.photo)
+        await self.send("Кот стал мэром")
+        first = self.entry()["spec"]["lead"]
+        self.assertTrue(any(first.endswith(line) for line in news_leads.RULES[0][1]))
+        await self.send(click=self.result("relead:"))
+        self.assertNotEqual(first, self.entry()["spec"]["lead"])
+        await self.send(click=self.result("slead:"))
+        await self.send("Его замом назначили мышь")
+        await self.send(click=self.result("sphoto:"))
+        await self.send(photo=[dict(self.photo[0], file_id="new")])
+        await self.send(click=self.result("style:"))
+        spec = self.entry()["spec"]
+        self.assertEqual((spec["text"], spec["lead"], spec["photo"]),
+                         ("Кот стал мэром", "Его замом назначили мышь", "new"))
+        await self.send(click=self.result("stext:"))
+        await self.send("На кухне пропали пельмени")
+        self.assertIn("пельмен", self.entry()["spec"]["lead"].lower())
+        await self.send(click=self.result("slead:"))
+        await self.pick("skip")
+        self.assertEqual(self.entry()["spec"]["lead"], "")
+
+    async def test_document_body_and_custom_bg(self):
+        await self.send("📜 Документ")
+        await self.pick("2")
+        await self.send("Артём")
+        await self.send(photo=self.photo)
+        await self.send(click=self.result("body:"))
+        await self.send("За храп\nХорошо слышно")
+        await self.send(click=self.result("sbg:"))
+        await self.send(photo=self.photo)
+        self.assertEqual(self.entry()["spec"], dict(kind="document", style=2, paper=0,
+            name="Артём", reason="За храп", detail="Хорошо слышно", photo="src", background="src"))
+        await self.send(click=self.result("sbg:"))
+        await self.pick("skip")
+        self.assertNotIn("background", self.entry()["spec"])
+
+    async def test_quote_background_and_overlay(self):
+        await self.send("🏛 Цитата")
+        await self.send("зачем")
+        await self.send(click=self.result("sbg:"))
+        await self.send(photo=self.photo)
+        self.assertEqual(self.entry()["spec"]["background"], "src")
+        await self.send(click=self.result("worse:"))
+        await self.send(click=self.result("stext:"))
+        await self.send("почему")
+        self.assertEqual(self.entry()["spec"]["level"], 1)
+        await self.send(click=self.result("original:"))
+        self.assertEqual(self.entry()["spec"]["text"], "почему")
+        await self.send("🫠 Всратизация")
+        await self.send(photo=self.photo)
+        await self.send(click=self.result("overlay:"))
+        await self.send("сверху\nснизу")
+        await self.send(click=self.result("sphoto:"))
+        await self.send(photo=self.photo)
+        self.assertEqual(self.entry()["spec"]["overlay"], "сверху\nснизу")
+
+    async def test_share_entry_and_caption_after_switch(self):
+        await self.send("/start make_news")
+        await self.send(photo=self.photo, caption="Кот сел на подоконник")
+        first = self.entry()["spec"]
+        result = self.latest("sendPhoto")
+        self.assertIn('href="https://t.me/randomem_bot?start=make_news"', result.caption)
+        self.assertEqual(result.parse_mode, "HTML")
+        await self.send(click=self.result("style:"))
+        media = self.latest("editMessageMedia").media
+        self.assertIn("make_news", media.caption)
+        self.assertEqual(media.parse_mode, "HTML")
+        self.assertEqual(first["lead"], self.entry()["spec"]["lead"])
+        previous = self.entry()["spec"]["style"]
+        await self.send("📰 Новость")
+        await self.send(photo=self.photo, caption="Кошка села на подоконник")
+        self.assertNotEqual(self.entry()["spec"]["style"], previous)
+        self.assertEqual(studio.initial("news", 717, previous)["style"], previous)
+        await self.send("/start make_unknown")
+        self.assertEqual(self.latest("sendMessage").text, bot.START_TEXT)
+
+    async def test_shared_subscription(self):
+        with patch.object(bot, "is_subscribed", AsyncMock(return_value=False)):
+            await self.send("/start make_card")
+            self.assertIn("check_sub:card", self.buttons())
+        await self.send(click="check_sub:card")
+        await self.pick("daily")
+        self.assertIn("make_card", self.latest("sendPhoto").caption)
+
+    async def test_chat_updates(self):
+        from aiogram.fsm.context import FSMContext
+        from aiogram.fsm.storage.base import StorageKey
+        import chatflow
+        state = FSMContext(bot.dp.fsm.storage, StorageKey(bot_id=987654, chat_id=717, user_id=717))
+        draft = chatflow.blank_draft()
+        chatflow._add(draft, kind="text", text="Старая фраза")
+        await state.update_data(ready_chat={"key":"test", "draft":draft})
+        msg = Message.model_validate(self.base, context={"bot": self.api})
+        cb = AsyncMock(data="chatfix:test:line:0", message=msg, from_user=msg.from_user)
+        await chatflow.change_chat(cb, state, self.api)
+        await chatflow.change_line(msg.model_copy(update={"text":"Новая фраза"}), state, self.api)
+        data = await state.get_data()
+        self.assertEqual(data["draft"]["items"][0]["text"], "Новая фраза")
+        self.assertIn("make_chat", self.latest("sendPhoto").caption)
+        theme = next(name for name in chatflow.chatgen.THEMES if name != draft["theme"])
+        cb.data = f'chatfix:{data["ready_chat"]["key"]}:theme:{theme}'
+        await chatflow.change_chat(cb, state, self.api)
+        data = await state.get_data()
+        self.assertEqual(data["draft"]["theme"], theme)
+        self.assertEqual(data["draft"]["items"][0]["text"], "Новая фраза")
+
+    async def test_keyboard_and_return_to_help(self):
+        await self.send("/start")
+        keyboard = self.latest("sendMessage").reply_markup.keyboard
+        self.assertEqual(len(keyboard), 6)
+        self.assertEqual({b.text for row in keyboard for b in row}, {
+            *studio.DIRECT, bot.BTN_CHAT, bot.BTN_PACKS, bot.BTN_HELP, bot.BTN_SUBMIT,
+            bot.BTN_CUSTOM_MEME, bot.BTN_RANDOM, studio.FAVORITES})
+        await self.send("🏛 Цитата")
+        await self.send(bot.BTN_HELP)
+        self.assertIn("Все стили", self.latest("sendMessage").text)
+        await self.send(photo=self.photo, caption="текст")
+        self.assertEqual(self.entry()["spec"]["kind"], "custom")
+
+    async def test_old_document_and_favorite_pagination(self):
+        render_store.save("old", 717, 717, {"spec": {"kind":"document","style":6,"name":"А"},
+                                         "rendered_file_id":"old-doc"})
+        await self.send(click="style:old")
+        self.assertEqual(self.entry()["spec"]["paper"], 1)
+        for i in range(10):
+            render_store.preferences(717, "quote", toggle=i)
+        await self.send(studio.FAVORITES)
+        self.assertIn("favpage:1", self.buttons())
+        await self.send(click="favpage:1")
+        self.assertIn("favuse:quote:9", self.buttons("editMessageText"))
+        self.assertIn("favpage:0", self.buttons("editMessageText"))
+
+
 class FormatTests(unittest.TestCase):
+    def test_whole_deck(self):
+        count = len(greetings.HOLIDAYS)
+        self.assertGreaterEqual(count, 1095)
+        for col in zip(*greetings.HOLIDAYS, strict=True):
+            self.assertEqual(len({entry.casefold().strip() for entry in col}), count)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(render_store, "DB_FILE", Path(tmp)/"test.db"):
+            draws = [render_store.draw_holiday(55, count) for _ in range(count)]
+            self.assertEqual(set(draws), set(range(count)))
+            self.assertNotEqual(draws[-1], render_store.draw_holiday(55, count))
+            self.assertEqual({render_store.draw_holiday(66, 3) for _ in range(3)}, {0, 1, 2})
+            self.assertEqual(render_store.draw_holiday(66, 4), 3)
+
+    def test_leads(self):
+        self.assertIn("котлет", news_leads.pick("Котлета").lower())
+        self.assertIn("марсиан", news_leads.pick("Прилетели марсиане").lower())
+        for _, lines in news_leads.RULES:
+            self.assertTrue(all(len(line) <= 140 for line in lines))
+
+    def test_composed_news(self):
+        for who, stem in [("Кот сел", "кот"), ("Кошка села", "кош"), ("Котята залезли", "котят")]:
+            seen = []
+            for _ in range(20):
+                line = news_leads.pick(who + " на подоконник", seen)
+                self.assertIn(stem, line.lower())
+                self.assertRegex(line.lower(), "подоконник|стекл|окн")
+                self.assertLessEqual(len(line), 140)
+                self.assertNotIn(line, seen)
+                seen.append(line)
+            self.assertGreaterEqual(len({line.split(". ")[-1] for line in seen}), 4)
+
+    def test_grid_assets_and_numbering(self):
+        for kind, styles in art.STYLES.items():
+            items = []
+            for page, indices in enumerate(art.pages(kind)):
+                items.extend(indices)
+                with Image.open(art.preview_path(kind, page)) as im:
+                    im.verify()
+            self.assertEqual(items, list(range(len(styles))))
+
     def test_all_templates_render_locally(self):
         raw = fixture()
         specs = [dict(kind="quote", text="привет 👋", author="", style=i)
                  for i in range(len(art.QUOTES))]
         specs += [dict(kind="document", name="Никита", style=i) for i in range(len(art.DOCS))]
-        specs += [dict(kind="news", text="Срочно", style=i) for i in range(len(art.NEWS))]
+        specs += [dict(kind="news", text="Ж"*180, lead="Ш"*140, style=i) for i in range(len(art.NEWS))]
         specs += [dict(kind="card", text=title, wish=wish, style=i % 2)
                   for i, (_, title, wish) in enumerate(art.CARDS)]
+        specs += [dict(kind="document", name="Артём", style=8, paper=i)
+                  for i in range(len(art.PAPERS))]
+        specs += [dict(kind="card", text="С пятницей", wish="!"*80, style=i)
+                  for i in range(len(art.BACKGROUNDS))]
         specs.append(dict(kind="quote", text="Щ"*350, author="Й"*60, style=0))
         for spec in specs:
             with self.subTest(spec=spec):

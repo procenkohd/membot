@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 import sqlite3
 import time
 from typing import Optional
@@ -84,3 +85,57 @@ def get(render_id: str, chat_id: int, user_id: int) -> Optional[dict]:
         return json.loads(row[0])
     except (TypeError, json.JSONDecodeError):
         return None
+
+
+def preferences(user_id: int, kind: str, *, last=None, toggle=None):
+    """Per-user style numbers only. Preferences survive render history cleanup."""
+    db = _connect()
+    try:
+        with db:
+            db.execute("""CREATE TABLE IF NOT EXISTS styles (
+                user_id INTEGER, kind TEXT, last INTEGER, stars TEXT NOT NULL,
+                PRIMARY KEY (user_id, kind))""")
+            if toggle is not None or last is not None:
+                db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT last, stars FROM styles WHERE user_id=? AND kind=?",
+                             (user_id, kind)).fetchone()
+            current, stars = (row[0], json.loads(row[1])) if row else (None, [])
+            if toggle is not None:
+                if toggle in stars:
+                    stars.remove(toggle)
+                else:
+                    stars.append(toggle)
+            if last is not None:
+                current = last
+            if toggle is not None or last is not None:
+                db.execute("INSERT OR REPLACE INTO styles VALUES (?, ?, ?, ?)",
+                           (user_id, kind, current, json.dumps(stars)))
+            return current, stars
+    finally:
+        db.close()
+
+
+def draw_holiday(user_id: int, size: int, avoid=None) -> int:
+    """Draw without replacement, even after a restart or an expansion of the deck."""
+    db = _connect()
+    try:
+        with db:
+            db.execute("""CREATE TABLE IF NOT EXISTS holiday_decks (
+                user_id INTEGER PRIMARY KEY, size INTEGER, remaining TEXT, last INTEGER)""")
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT size, remaining, last FROM holiday_decks WHERE user_id=?",
+                             (user_id,)).fetchone()
+            count, data, last = row or (0, "[]", None)
+            remaining = [i for i in json.loads(data) if i < size]
+            if count < size:
+                remaining.extend(range(count, size))
+            if not remaining:
+                remaining = list(range(size))
+            candidates = [i for i in remaining if i not in (last, avoid)]
+            chosen = random.choice(candidates or remaining)
+            remaining.remove(chosen)
+            db.execute("INSERT OR REPLACE INTO holiday_decks VALUES (?, ?, ?, ?)",
+                       (user_id, size, json.dumps(remaining, separators=(",", ":")), chosen))
+            return chosen
+    finally:
+        db.close()

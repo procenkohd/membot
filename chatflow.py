@@ -17,6 +17,7 @@ import random
 from io import BytesIO
 from pathlib import Path
 from typing import Optional
+from uuid import uuid4
 
 from aiogram import Bot, F, Router
 from aiogram.filters import StateFilter
@@ -49,6 +50,7 @@ cancel_kb = ui.cancel_kb    # выход обрабатывает общий х�
 
 
 class ChatStates(StatesGroup):
+    edit_line = State()
     contact_name = State()      # имя собеседника (оно же в шапке)
     contact_avatar = State()    # его аватарка
     my_name = State()           # как зовут самого пользователя
@@ -490,7 +492,7 @@ def mode_kb() -> InlineKeyboardMarkup:
 @router.message(F.text == BTN_CHAT)
 async def chat_start(message: Message, state: FSMContext) -> None:
     await state.set_state(ChatStates.settings)
-    await state.update_data(draft=blank_draft())
+    await state.update_data(draft=blank_draft(), ready_chat=None)
     await message.answer("делаем переписку. я проведу по шагам", reply_markup=cancel_kb)
     await message.answer("какой чат рисуем?", reply_markup=mode_kb())
 
@@ -1219,8 +1221,10 @@ async def file_name(message: Message, state: FSMContext) -> None:
 
 # ---------- отрисовка ----------
 
-def after_kb() -> InlineKeyboardMarkup:
+def after_kb(key) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✏️ Изменить текст", callback_data=f"chatfix:{key}:list:0"),
+         InlineKeyboardButton(text="🖼 Заменить фон", callback_data=f"chatfix:{key}:bg")],
         [InlineKeyboardButton(text="➕ дописать", callback_data="chat:more")],
         [InlineKeyboardButton(text="🆕 новая переписка", callback_data="chat:new")],
     ])
@@ -1234,30 +1238,104 @@ async def render(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
         await callback.answer("переписка пустая, напиши хоть что-нибудь", show_alert=True)
         return
     await callback.answer("рисую")
+    await _send_chat(callback.message, state, bot, callback.from_user.id, draft)
+
+
+async def _send_chat(message, state, bot, uid, draft):
     try:
         pages = await render_draft(bot, draft)
     except Exception:
-        await callback.message.answer("не получилось собрать скрин, попробуй убрать последнее")
+        await message.answer("не получилось собрать скрин, попробуй убрать последнее")
         raise
 
-    caption = await ui.bot_caption(bot)
+    caption = await ui.bot_caption(bot, "chat")
     if len(pages) == 1:
         # кнопка «в стикеры» живёт под самой картинкой: колбэк берёт file_id
         # прямо из сообщения, поэтому она работает и после перезапуска бота
-        await callback.message.answer_photo(
-            BufferedInputFile(pages[0].read(), filename="chat.jpg"), caption=caption,
+        await message.answer_photo(
+            BufferedInputFile(pages[0].read(), filename="chat.jpg"), caption=caption, parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[stickers.sticker_btn()]]))
     else:
         # в альбоме подпись показывается только у первой картинки
         media = [InputMediaPhoto(
             media=BufferedInputFile(b.read(), filename=f"chat{i}.jpg"),
-            caption=caption if i == 0 else None)
+            caption=caption if i == 0 else None, parse_mode="HTML")
             for i, b in enumerate(pages)]
-        await callback.message.answer_media_group(media)
-    usage_stats.record(callback.from_user.id, "chat")
-    await callback.message.answer(
+        await message.answer_media_group(media)
+    key = uuid4().hex[:10]
+    await state.set_state(ChatStates.builder)
+    await state.update_data(draft=draft, ready_chat={"key": key, "draft": draft}, line_index=None)
+    usage_stats.record(uid, "chat")
+    await message.answer(
         f"готово, {len(pages)} шт. листаются по порядку" if len(pages) > 1 else "готово",
-        reply_markup=after_kb())
+        reply_markup=after_kb(key))
+
+
+@router.callback_query(F.data.startswith("chatfix:"))
+async def change_chat(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    data = await state.get_data()
+    ready = data.get("ready_chat") or {}
+    _, key, action, *args = callback.data.split(":")
+    if ready.get("key") != key:
+        await callback.answer("открой кнопки у последней переписки", show_alert=True)
+        return
+    draft = ready["draft"]
+    items = draft["items"]
+    prefix = f"chatfix:{key}:"
+
+    def btn(label, value):
+        return InlineKeyboardButton(text=label, callback_data=prefix + value)
+
+    if action == "bg":
+        await callback.answer()
+        buttons = [btn(str(i+1), "theme:"+name) for i, name in enumerate(chatgen.THEMES)]
+        rows = [buttons[i:i+6] for i in range(0, len(buttons), 6)]
+        await callback.message.answer_photo(FSInputFile(THEME_PREVIEW), caption="выбери новый фон чата",
+                                            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        return
+    if action == "theme" and args and args[0] in chatgen.THEMES:
+        await callback.answer("рисую")
+        await _send_chat(callback.message, state, bot, callback.from_user.id, dict(draft, theme=args[0]))
+        return
+    indexes = [i for i, item in enumerate(items) if item["kind"] in ("text", "photo", "service")]
+    if not indexes or not args or not args[0].isdigit():
+        await callback.answer("здесь нет текстовых реплик", show_alert=True)
+        return
+    n = int(args[0])
+    if action == "line" and n in indexes:
+        await callback.answer()
+        await state.update_data(line_index=n)
+        await state.set_state(ChatStates.edit_line)
+        await callback.message.answer("пришли новый текст вместо реплики\n" + items[n].get("text", ""),
+                                      reply_markup=cancel_kb)
+        return
+    if action == "list" and n < len(indexes):
+        await callback.answer()
+        rows = [[btn(f'{i+1}. {items[i].get("text") or "фото"}'[:46], f"line:{i}")] for i in indexes[n:n+8]]
+        nav = []
+        if n:
+            nav.append(btn("⬅️", f"list:{max(0,n-8)}"))
+        if n+8 < len(indexes):
+            nav.append(btn("➡️", f"list:{n+8}"))
+        if nav:
+            rows.append(nav)
+        await callback.message.answer("какую реплику заменить?", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        return
+    await callback.answer("выбери реплику заново")
+
+
+@router.message(ChatStates.edit_line, F.text)
+async def change_line(message: Message, state: FSMContext, bot: Bot) -> None:
+    data = await state.get_data()
+    text = message.text.strip()
+    if not 1 <= len(text) <= 400:
+        await message.answer("пришли от 1 до 400 символов")
+        return
+    draft = data["ready_chat"]["draft"]
+    items = list(draft["items"])
+    i = data["line_index"]
+    items[i] = dict(items[i], text=text)
+    await _send_chat(message, state, bot, message.from_user.id, dict(draft, items=items))
 
 
 @router.callback_query(F.data == "chat:more")
@@ -1275,6 +1353,6 @@ async def render_more(callback: CallbackQuery, state: FSMContext) -> None:
 @router.callback_query(F.data == "chat:new")
 async def render_new(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(ChatStates.settings)
-    await state.update_data(draft=blank_draft())
+    await state.update_data(draft=blank_draft(), ready_chat=None)
     await callback.answer()
     await callback.message.answer("погнали заново. какой чат рисуем?", reply_markup=mode_kb())

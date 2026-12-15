@@ -16,6 +16,7 @@ except ZoneInfoNotFoundError:
     # Minimal hosting images may omit the system IANA database.
     TZ = timezone(timedelta(hours=3), "МСК")
 LABELS = {
+    "shared_start": "Запуск по ссылке с картинки или пака",
     "random": "Рандомный мем", "custom": "Свой мем",
     "edit_text": "Изменение текста", "repic": "Другая картинка",
     "reroll:all": "Другая подпись", "reroll:absurd": "Абсурднее",

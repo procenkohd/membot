@@ -25,6 +25,7 @@ import uuid
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.filters import CommandStart, Command, StateFilter
 from aiogram.fsm.context import FSMContext
+from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     Message,
@@ -68,7 +69,7 @@ SUBSCRIPTION_CHANNEL_ID = os.environ.get("SUBSCRIPTION_CHANNEL_ID", CHANNEL_ID).
 POST_CHANNEL_ID = os.environ.get("POST_CHANNEL_ID", CHANNEL_ID).strip()
 CHANNEL_URL = os.environ.get("CHANNEL_URL", "").strip()
 
-dp = Dispatcher(storage=SQLiteStorage(data_path("fsm.sqlite3")))
+dp = Dispatcher(storage=SQLiteStorage(data_path("fsm.sqlite3")), events_isolation=SimpleEventIsolation())
 
 MAX_MEME_TEXT = 500
 MAX_PHRASE_TEXT = 500
@@ -87,14 +88,21 @@ async def is_subscribed(bot: Bot, user_id: int) -> bool:
         return False
 
 
-def subscribe_kb() -> InlineKeyboardMarkup:
+def shared_mode(text):
+    command, _, payload = (text or "").partition(" ")
+    if command.split("@")[0] == "/start" and payload.startswith("make_") and payload[5:] in ui.SHARE_MODES:
+        return payload[5:]
+    return None
+
+
+def subscribe_kb(mode=None) -> InlineKeyboardMarkup:
     channel_url = CHANNEL_URL
     if not channel_url and SUBSCRIPTION_CHANNEL_ID.startswith("@"):
         channel_url = f"https://t.me/{SUBSCRIPTION_CHANNEL_ID.lstrip('@')}"
     rows = []
     if channel_url:
         rows.append([InlineKeyboardButton(text="➡️ Подписаться на канал", url=channel_url)])
-    rows.append([InlineKeyboardButton(text="✅ Проверить", callback_data="check_sub")])
+    rows.append([InlineKeyboardButton(text="✅ Проверить", callback_data=f"check_sub:{mode}" if mode else "check_sub")])
     return InlineKeyboardMarkup(
         inline_keyboard=rows
     )
@@ -110,7 +118,7 @@ class SubscriptionGateMiddleware(BaseMiddleware):
                 and event.from_user.id == ADMIN_ID
                 and (event.text or "").split(" ")[0].split("@")[0] in ("/stats", "/feedback")):
             return await handler(event, data)
-        if isinstance(event, CallbackQuery) and event.data == "check_sub":
+        if isinstance(event, CallbackQuery) and (event.data or "").split(":")[0] == "check_sub":
             return await handler(event, data)
 
         user = event.from_user
@@ -124,7 +132,8 @@ class SubscriptionGateMiddleware(BaseMiddleware):
                 await event.answer()
                 await event.message.answer(text, reply_markup=subscribe_kb())
             else:
-                await event.answer(text, reply_markup=subscribe_kb())
+                mode = shared_mode(event.text) if not event.forward_origin else None
+                await event.answer(text, reply_markup=subscribe_kb(mode))
             return  # дальше хендлер не пускаем
 
         if user:
@@ -141,12 +150,13 @@ dp.callback_query.middleware(SubscriptionGateMiddleware())
 
 BTN_ADD_PHRASE = "✍️ Добавить фразу"
 BTN_CUSTOM_MEME = "🖼 Свой мем"
-BTN_CHAT = chatflow.BTN_CHAT
-BTN_PACKS = stickers.BTN_PACKS
-BTN_SUBMIT = "📮 Предложить в канал"
+BTN_CHAT = "💬 Переписка"
+BTN_PACKS = "🧩 Стикеры"
+BTN_SUBMIT = "📮 Предложка"
+BTN_RANDOM = "🎲 Рандомный мем"
 BTN_HELP = "❓ Помощь"
 BTN_CANCEL = ui.BTN_CANCEL
-BTN_REPIC = "🖼 Другая картинка"
+BTN_REPIC = "🖼 Заменить фон"
 BTN_ANOTHER_CAPTION = "🎲 Другая подпись"
 BTN_MORE_ABSURD = "🤡 Сделай абсурднее"
 BTN_HARDER = "☠️ Сделай жёстче"
@@ -154,13 +164,14 @@ BTN_SMARTER = "🧠 Сделай интеллектуальнее"
 BTN_EDIT_TEXT = "✏️ Изменить текст"
 
 main_kb = ReplyKeyboardMarkup(
-    keyboard=[
-        [KeyboardButton(text=BTN_CUSTOM_MEME), KeyboardButton(text=studio.BUTTON)],
-        [KeyboardButton(text=BTN_CHAT)],
-        [KeyboardButton(text=BTN_PACKS), KeyboardButton(text=BTN_SUBMIT)],
-        [KeyboardButton(text=BTN_ADD_PHRASE)],
-        [KeyboardButton(text=BTN_HELP)],
-    ],
+    keyboard=[[KeyboardButton(text=a), KeyboardButton(text=b)] for a, b in (
+        (BTN_CUSTOM_MEME, BTN_RANDOM),
+        ("🏛 Цитата", "🌹 Открытка"),
+        ("📰 Новость", "📜 Документ"),
+        (BTN_CHAT, "🫠 Всратизация"),
+        (BTN_PACKS, BTN_SUBMIT),
+        (studio.FAVORITES, BTN_HELP),
+    )],
     resize_keyboard=True,
 )
 
@@ -378,6 +389,7 @@ def moderation_error(require_channel: bool = False) -> str | None:
 
 
 class MemeStates(StatesGroup):
+    waiting_random = State()
     waiting_edit_choice = State()
     waiting_edit_text = State()
     waiting_edit_photo = State()
@@ -397,49 +409,60 @@ class AdminStates(StatesGroup):
 
 START_TEXT = (
     "кидай фотку — подпись придумаю сам.\n"
-    "уже придумал? напиши её прямо под фото. одна строка — снизу, две — сверху и снизу.\n\n"
-    "перешли чьё-нибудь сообщение — увековечим цитату.\n"
-    "открытки, новости и прочая хрень — в «🎨 Ещё форматы»."
+    "уже придумал? напиши её под фото. одна строка — снизу, две — сверху и снизу.\n\n"
+    "перешли сообщение — сразу сделаю цитату без имени. автора можно дописать потом.\n"
+    "остальное — на кнопках внизу. если потерялся, жми /help."
 )
 
 
 def build_help_text() -> str:
     count = stats.monthly_active_count()
-    users_line = f"\nботом пользуются ~{count} человек в этом месяце\n" if count >= 5 else ""
+    users_line = f"\n\nботом пользуются ~{count} человек в этом месяце" if count >= 5 else ""
     return (
-        f"{START_TEXT}\n"
-        "в «Ещё форматы» есть и шуточные документы. «🫠 Всратизировать» портит копию картинки в четыре захода.\n"
-        "«👎 Не смешно» — один голос против случайной фразы. свои подписи админу автоматически не уходят.\n"
-        f"{users_line}\n"
-        "кнопки:\n"
-        f"{BTN_ADD_PHRASE} — добавить свою фразу в общую базу\n"
-        f"{BTN_CUSTOM_MEME} — загрузить своё фото и самому написать для него текст "
-        "(это не рандомный мем — надпись придумываешь ты)\n"
-        f"{BTN_CHAT} — собрать скриншот переписки: имена, аватарки, реплики, "
-        "голосовые, кружки, стикеры. бот ведёт по шагам, ничего писать "
-        "спецсимволами не надо\n"
-        f"{BTN_SUBMIT} — предложить мем в канал (после ручной проверки)\n"
-        f"{BTN_PACKS} — свои стикерпаки: под каждым мемом есть кнопка "
-        "«в стикеры», можно и просто накидать своих картинок\n\n"
-        "под готовым мемом можно отдельно попросить другую, абсурдную, "
-        "жёсткую или интеллектуальную подпись — картинка останется той же\n\n"
-        "«✏️ Изменить текст» — написать свою подпись или поменять только верх/низ. "
-        "для двух частей подписи используй обычный Enter.\n\n"
-        "команды (для тех кто любит текстом):\n"
-        "/add текст — то же самое что кнопка, но одним сообщением\n"
-        "/reset — сбросить очередь показанных фраз для этого чата"
+        f"{START_TEXT}\n\n"
+        "🏛 Цитата — напиши или перешли текст. «👤 Автор» добавит или уберёт имя.\n"
+        "🌹 Открытка — жми «🎲 Открытка дня» или выбери свой повод. листай праздники сколько хочешь.\n"
+        "📰 Новость — пришли фото с заголовком. лид можно заменить или убрать. на картинке будет пометка «пародия».\n"
+        "📜 Документ — выбери бумажку и напиши имя.\n\n"
+        "под готовой картинкой меняй текст и фон. листай стили стрелками. «📚 Все стили» покажет примеры. "
+        "нажми номер, чтобы примерить стиль. «☆ В избранное» добавит оформление в ⭐ Избранное. "
+        "у новостей оформление случайное, для остальных форматов запомню последний стиль.\n\n"
+        "🫠 Всратизация — 4 степени порчи картинки. оригинал можно вернуть.\n"
+        "💬 Переписка — собери скрин чата по шагам.\n"
+        "🧩 Стикеры — создай пак или добавь в него мем.\n"
+        "📮 Предложка — пришли картинку в канал или фразу для базы. "
+        "свои подписи автоматически админу не уходят.\n\n"
+        "под обычным мемом можно поменять фото, текст целиком или только верх и низ. "
+        "под случайным — попросить другую подпись или нажать «👎 Не смешно».\n"
+        "/add текст — предложить фразу. /reset — сбросить очередь подписей."
+        f"{users_line}"
     )
 
 
 # ---------- старт и помощь ----------
 
-dp.message.register(studio.forwarded, StateFilter(None), F.forward_origin, F.text, F.chat.type == "private")
-
-
 @dp.message(F.text, ~F.forward_origin, CommandStart())
 async def cmd_start(message: Message, state: FSMContext) -> None:
+    await start_mode(message, state, message.from_user.id, shared_mode(message.text))
+
+
+async def start_mode(message, state, uid, mode):
     await reset_state(state)
-    await message.answer(START_TEXT, reply_markup=main_kb)
+    if mode not in ui.SHARE_MODES:
+        await message.answer(START_TEXT, reply_markup=main_kb)
+        return
+    usage_stats.record(uid, "shared_start")
+    if mode in studio.FIRST_STEP:
+        await message.answer(studio.MODES[mode], reply_markup=main_kb)
+        await studio.ask(message, state, studio.FIRST_STEP[mode], studio.initial(mode, uid))
+    elif mode == "chat":
+        await chatflow.chat_start(message, state)
+    elif mode == "random":
+        await random_menu(message, state)
+    elif mode == "custom":
+        await custom_meme_start(message, state)
+    elif mode == "pack":
+        await stickers.show_packs(message, uid)
 
 
 @dp.message(F.text, ~F.forward_origin, Command("feedback"))
@@ -488,8 +511,9 @@ async def cmd_stats(message: Message) -> None:
 
 
 @dp.message(F.text, ~F.forward_origin, Command("help"))
-@dp.message(F.text == BTN_HELP)
-async def cmd_help(message: Message) -> None:
+@dp.message(F.text == BTN_HELP, ~F.forward_origin)
+async def cmd_help(message: Message, state: FSMContext) -> None:
+    await reset_state(state)
     await message.answer(build_help_text(), reply_markup=main_kb)
 
 
@@ -505,13 +529,76 @@ async def cmd_reset(message: Message) -> None:
 
 # ---------- отмена (работает в любом состоянии) ----------
 
-@dp.message(F.text == BTN_CANCEL)
+@dp.message(F.text == BTN_CANCEL, ~F.forward_origin)
 async def cancel_any(message: Message, state: FSMContext) -> None:
     await reset_state(state)
     await message.answer("отменил. можно продолжать как обычно.", reply_markup=main_kb)
 
 
-# ---------- добавление фразы через кнопку ----------
+# ---------- форматы и главное меню ----------
+
+_render_gate = asyncio.Semaphore(2)
+
+
+async def render_image(renderer, *args, **kwargs):
+    """Pillow rendering doesn't block /start and other users' updates."""
+    async with _render_gate:
+        return await asyncio.to_thread(renderer, *args, **kwargs)
+
+
+studio.register(dp, main_kb, reset_state, render_image, find_render)
+
+
+@dp.message(F.text == BTN_CHAT)
+async def chat_menu(message: Message, state: FSMContext) -> None:
+    await reset_state(state)
+    await chatflow.chat_start(message, state)
+
+
+@dp.message(F.text == BTN_PACKS)
+async def stickers_menu(message: Message, state: FSMContext) -> None:
+    await reset_state(state)
+    await stickers.my_packs(message)
+
+
+@dp.message(F.text == BTN_RANDOM)
+async def random_menu(message: Message, state: FSMContext) -> None:
+    await reset_state(state)
+    await state.set_state(MemeStates.waiting_random)
+    await message.answer("пришли фото, я сам подберу подпись", reply_markup=cancel_kb)
+
+
+@dp.message(MemeStates.waiting_random)
+async def random_photo(message: Message, state: FSMContext, bot: Bot) -> None:
+    if not message.photo and not (message.document and (message.document.mime_type or "").startswith("image/")):
+        await message.answer("жду картинку или жми «Отмена»")
+        return
+    await reset_state(state)
+    file_id = message.photo[-1].file_id if message.photo else message.document.file_id
+    await handle_image(message, state, bot, file_id, random_only=True)
+    await message.answer("можно кидать следующее фото", reply_markup=main_kb)
+
+
+@dp.message(F.text == BTN_SUBMIT)
+async def suggest_menu(message: Message, state: FSMContext) -> None:
+    await reset_state(state)
+    await message.answer("что хочешь предложить?", reply_markup=studio.keyboard([
+        [studio.button("🖼 Мем в канал", "suggest:post"), studio.button(BTN_ADD_PHRASE, "suggest:phrase")],
+        [studio.button("✖️ Отмена", "suggest:cancel")],
+    ]))
+
+
+@dp.callback_query(F.data.in_({"suggest:post", "suggest:phrase", "suggest:cancel"}))
+async def suggest_choice(callback: CallbackQuery, state: FSMContext) -> None:
+    await callback.answer()
+    await reset_state(state)
+    if callback.data == "suggest:post":
+        await submit_start(callback.message, state)
+    elif callback.data == "suggest:phrase":
+        await add_phrase_start(callback.message, state)
+    else:
+        await callback.message.answer("отменил", reply_markup=main_kb)
+
 
 @dp.message(F.text == BTN_ADD_PHRASE)
 async def add_phrase_start(message: Message, state: FSMContext) -> None:
@@ -710,7 +797,7 @@ async def edit_text_finish(message: Message, state: FSMContext, bot: Bot) -> Non
         file = await bot.get_file(entry["source_file_id"])
         image_bytes = (await bot.download_file(file.file_path)).read()
         result = await render_image(render_by_spec, image_bytes, spec)
-        sent = await message.answer_photo(BufferedInputFile(result.read(), filename="meme.jpg"), caption=await ui.bot_caption(bot))
+        sent = await message.answer_photo(BufferedInputFile(result.read(), filename="meme.jpg"), caption=await ui.bot_caption(bot, "custom"), parse_mode="HTML")
     except Exception:
         logger.exception("Failed to edit meme text")
         await message.answer("не получилось собрать мем. попробуй ещё раз или нажми «✖️ Отмена»")
@@ -738,16 +825,9 @@ async def edit_text_need_photo(message: Message) -> None:
     await message.answer("пришли исходную картинку как фото без надписей, или нажми «✖️ Отмена»")
 
 
-_render_gate = asyncio.Semaphore(2)
-
-
-async def render_image(renderer, *args, **kwargs):
-    """Pillow rendering doesn't block /start and other users' updates."""
-    async with _render_gate:
-        return await asyncio.to_thread(renderer, *args, **kwargs)
-
 @dp.message(F.text == BTN_CUSTOM_MEME)
 async def custom_meme_start(message: Message, state: FSMContext) -> None:
+    await reset_state(state)
     await state.set_state(MemeStates.waiting_custom_photo)
     await message.answer(
         "пришли фото с подписью. одна строка — снизу, две — сверху и снизу.\n"
@@ -857,7 +937,7 @@ async def send_custom(message: Message, state: FSMContext, bot: Bot,
     render_id = new_render_id()
     sent = await message.answer_photo(
         BufferedInputFile(meme_buf.read(), filename="meme.jpg"),
-        caption=await ui.bot_caption(bot),
+        caption=await ui.bot_caption(bot, "custom"), parse_mode="HTML",
     )
     if not quick:
         await message.answer("можно кидать следующее фото", reply_markup=main_kb)
@@ -932,7 +1012,7 @@ async def repic_photo(message: Message, state: FSMContext, bot: Bot) -> None:
     kb = try_again_kb(render_id) if spec.get("kind") == "random" else submit_this_kb(render_id)
     sent = await message.answer_photo(
         BufferedInputFile(meme_buf.read(), filename="meme.jpg"),
-        caption=await ui.bot_caption(bot))
+        caption=await ui.bot_caption(bot, spec["kind"]), parse_mode="HTML")
     await message.answer("можно менять картинку дальше или кидать новое фото",
                          reply_markup=main_kb)
     entry = {
@@ -956,8 +1036,9 @@ async def handle_document_photo(message: Message, state: FSMContext, bot: Bot) -
     await handle_image(message, state, bot, message.document.file_id)
 
 
-async def handle_image(message: Message, state: FSMContext, bot: Bot, file_id: str) -> None:
-    text = (getattr(message, "caption", None) or "").strip()
+async def handle_image(message: Message, state: FSMContext, bot: Bot, file_id: str,
+                       *, random_only=False) -> None:
+    text = "" if random_only else (getattr(message, "caption", None) or "").strip()
     if text:
         await send_custom(message, state, bot, {"custom_photo_file_id": file_id}, text, quick=True)
         return
@@ -969,13 +1050,13 @@ async def handle_image(message: Message, state: FSMContext, bot: Bot, file_id: s
         meme_buf = await render_image(make_meme, image_bytes, top, bottom or "")
     except Exception:
         logger.exception("Failed to render meme")
-        await message.answer("что-то пошло не так при генерации, но это тоже часть постиронии")
+        await message.answer("что-то пошло не так при генерации, но это тоже часть постиронии", reply_markup=main_kb)
         return
 
     render_id = new_render_id()
     sent = await message.answer_photo(
         BufferedInputFile(meme_buf.read(), filename="meme.jpg"),
-        caption=await ui.bot_caption(bot),
+        caption=await ui.bot_caption(bot, "random"), parse_mode="HTML",
     )
     entry = random_render_entry(file_id, sent.photo[-1].file_id, phrase, layout=meme_buf.layout)
     await persist_render(state, render_id, entry, message.chat.id, message.from_user.id)
@@ -1022,7 +1103,7 @@ async def reroll_meme(callback: CallbackQuery, state: FSMContext, bot: Bot,
     new_id = new_render_id()
     sent = await callback.message.answer_photo(
         BufferedInputFile(meme_buf.read(), filename="meme.jpg"),
-        caption=await ui.bot_caption(bot),
+        caption=await ui.bot_caption(bot, "random"), parse_mode="HTML",
     )
     entry = random_render_entry(file_id, sent.photo[-1].file_id, phrase, category, meme_buf.layout)
     await persist_render(
@@ -1089,6 +1170,9 @@ async def submit_custom(callback: CallbackQuery, state: FSMContext) -> None:
     if not entry:
         await callback.answer("не нашёл мем, загрузи заново", show_alert=True)
         return
+    if entry.get("submitted"):
+        await callback.answer("уже отправлено")
+        return
     rendered_file_id = entry["rendered_file_id"]
 
     await callback.answer()
@@ -1114,12 +1198,13 @@ async def noop_cb(callback: CallbackQuery) -> None:
 # ---------- предложка: фото (+ опционально текст) на модерацию ----------
 
 
-@dp.message(F.text == BTN_SUBMIT)
+@dp.message(F.text == "📮 Предложить в канал")
 async def submit_start(message: Message, state: FSMContext) -> None:
     error = moderation_error(require_channel=True)
     if error:
         await message.answer(error, reply_markup=main_kb)
         return
+    await reset_state(state)
     await state.set_state(MemeStates.waiting_submit_photo)
     await message.answer(
         "пришли фото, которое хочешь предложить в канал",
@@ -1127,8 +1212,8 @@ async def submit_start(message: Message, state: FSMContext) -> None:
     )
 
 
-@dp.callback_query(F.data == "check_sub")
-async def check_sub(callback: CallbackQuery, bot: Bot) -> None:
+@dp.callback_query((F.data == "check_sub") | F.data.startswith("check_sub:"))
+async def check_sub(callback: CallbackQuery, bot: Bot, state: FSMContext) -> None:
     if await is_subscribed(bot, callback.from_user.id):
         usage_stats.record(callback.from_user.id, "active")
         try:
@@ -1136,10 +1221,7 @@ async def check_sub(callback: CallbackQuery, bot: Bot) -> None:
         except Exception:
             logger.exception("Failed to track stats")
         await callback.answer("подписка подтверждена!")
-        await callback.message.answer(
-            START_TEXT,
-            reply_markup=main_kb,
-        )
+        await start_mode(callback.message, state, callback.from_user.id, callback.data.partition(":")[2])
     else:
         await callback.answer("пока не вижу подписку, попробуй ещё раз через пару секунд", show_alert=True)
 
@@ -1180,16 +1262,24 @@ async def submit_got_text(message: Message, state: FSMContext, bot: Bot) -> None
         )
         return
 
-    sub_id = submission_queue.add_submission(file_id, text, message.chat.id)
-    usage_stats.record(message.from_user.id, "submission")
     render_id = data.get("submit_render_id")
     source_message_id = data.get("submit_message_id")
+    kind = data.get("submit_kind")
+    if kind in studio.MODES:
+        entry = render_store.get(render_id, message.chat.id, message.from_user.id)
+        if not entry or entry["rendered_file_id"] != file_id:
+            await reset_state(state)
+            await message.answer("картинка изменилась. нажми «В предложку» под нужной версией.",
+                                 reply_markup=main_kb)
+            return
+    sub_id = submission_queue.add_submission(file_id, text, message.chat.id)
+    usage_stats.record(message.from_user.id, "submission")
     if render_id and source_message_id:
         try:
-            kind = data.get("submit_kind")
             if kind in studio.MODES:
-                entry = render_store.get(render_id, message.chat.id, message.from_user.id)
-                kb = studio.result_kb(render_id, entry["spec"], submitted=True) if entry else None
+                entry["submitted"] = True
+                render_store.save(render_id, message.chat.id, message.from_user.id, entry)
+                kb = studio.saved_kb(render_id, entry, message.from_user.id)
             else:
                 build_keyboard = try_again_kb if kind == "random" else submit_this_kb
                 kb = build_keyboard(render_id, submitted=True)
@@ -1361,9 +1451,6 @@ async def reject_phrase_submission(callback: CallbackQuery) -> None:
         await callback.message.edit_text(callback.message.text + "\n\n❌ ОТКЛОНЕНО")
     except Exception:
         pass
-
-
-studio.register(dp, main_kb, reset_state, render_image, find_render)
 
 
 async def main() -> None:
