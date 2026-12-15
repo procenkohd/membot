@@ -127,6 +127,16 @@ def split_signature(text):
     return text, None
 
 
+def form_options(spec):
+    if spec["kind"] != "quote" or spec.get("background"):
+        return None
+    if spec["style"] == 2:
+        return ("Произнёс", "Произнесла")
+    if spec["style"] == 5 or (not spec.get("author") and spec["style"] in (6, 17, 18)):
+        return ("Он", "Она")
+    return None
+
+
 def result_kb(token, spec, submitted=False, starred=False):
     rows = []
     kind = spec["kind"]
@@ -150,6 +160,10 @@ def result_kb(token, spec, submitted=False, starred=False):
         if kind == "quote":
             author_label = "👤 Изменить автора" if spec.get("author") else "👤 Указать автора"
             rows.insert(0, [button(author_label, f"author:{token}")])
+            if options := form_options(spec):
+                form = art.quote_form(spec.get("author", ""), spec.get("form"))
+                rows.insert(1, [button(("✓ " if value == form else "") + label, f"qform:{token}:{value}")
+                                for value, label in zip(("m", "f"), options)])
         if kind in ("card", "document"):
             extra = [button("👤 Портрет", f"sphoto:{token}")]
             if kind == "document":
@@ -529,7 +543,7 @@ def register(dp, main_kb, reset_state, render_image, find_render):
             return
         await finish(message, state, bot, message.from_user.id, spec, edit)
 
-    @dp.callback_query(F.data.regexp(r"^(style|prev|spin|star|grid|pick|restore|author|stext|sphoto|sbg|body|overlay|daily|rewish|slead|relead|worse|original):"))
+    @dp.callback_query(F.data.regexp(r"^(style|prev|spin|star|grid|pick|restore|author|qform|stext|sphoto|sbg|body|overlay|daily|rewish|slead|relead|worse|original):"))
     async def change(callback, state, bot):
         action, token, *other = callback.data.split(":")
         message, uid = callback.message, callback.from_user.id
@@ -564,6 +578,17 @@ def register(dp, main_kb, reset_state, render_image, find_render):
         i = current(spec)
         size = len(STYLES.get(kind, ()))
         target = {"token": token, "mid": message.message_id, "before": entry["rendered_file_id"]}
+        if action == "qform":
+            if not form_options(spec) or other not in (["f"], ["m"]):
+                await callback.answer("выбери форму под текущей цитатой")
+                return
+            if other[0] == art.quote_form(spec.get("author", ""), spec.get("form")):
+                await callback.answer("уже выбрано")
+                return
+            spec["form"] = other[0]
+            await callback.answer()
+            await show_result(message, bot, uid, spec, render_image, target)
+            return
         if action == "original" and spec.get("level"):
             spec.pop("level")
             await callback.answer()

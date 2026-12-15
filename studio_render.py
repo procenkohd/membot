@@ -190,9 +190,27 @@ def _portrait(im, photo, box, border):
     d.ellipse(box, outline="#fff5c7", width=3)
 
 
-def quote(text, author, style):
+# Only used to suggest the initial grammatical form of a printed byline.
+_FEMININE_NAMES = frozenset("""
+    мама мамуля мать маман мамочка бабушка бабуля бабка сестра подруга жена тётя тетя девушка дочь
+    маша мария машка анна аня оля ольга катя екатерина елена лена наташа наталья вера валя валентина
+    настя анастасия света светлана даша дарья татьяна таня алиса арина лиза елизавета юля юлия
+    кристина алина ира ирина ксения ксюша виталия полина виктория вика марина карина янина яна
+    соня софья софия люда людмила диана нина варя варвара алёна алена настюха
+""".split())
+
+
+def quote_form(author, selected=None):
+    if selected in ("m", "f"):
+        return selected
+    words = author.casefold().split()
+    return "f" if words and words[0] in _FEMININE_NAMES else "m"
+
+
+def quote(text, author, style, form=None):
+    female = quote_form(author, form) == "f"
     if style >= 7:
-        return extra_quote(text, author, style)
+        return extra_quote(text, author, style, female)
     if style < 2:
         im = _background(style)
         accent = GOLD if not style else "#97cdfa"
@@ -210,8 +228,9 @@ def quote(text, author, style):
             for y in (68, 782):
                 d.ellipse((x-10,y-10,x+10,y+10), fill=GOLD, outline="black", width=2)
         label(im, (100, 92, 980, 157), "НА ЭТОМ САМОМ МЕСТЕ", 40, GOLD, "oswald")
-        label(im, (95, 183, 985, 270), author or "НЕИЗВЕСТНЫЙ", 71, "white")
-        label(im, (100, 296, 980, 350), "ПРОИЗНЁС СЛЕДУЮЩЕЕ", 36, GOLD, "oswald")
+        label(im, (95, 183, 985, 270), author or ("НЕИЗВЕСТНАЯ" if female else "НЕИЗВЕСТНЫЙ"), 71, "white")
+        phrase = "ПРОИЗНЕСЛА СЛЕДУЮЩЕЕ" if female else "ПРОИЗНЁС СЛЕДУЮЩЕЕ"
+        label(im, (100, 296, 980, 350), phrase, 36, GOLD, "oswald")
         label(im, (103, 393, 977, 727), f"«{text}»", 69, "white", "pt_serif")
     elif style == 3:
         im = Image.new("RGB", (880, 1160), "#6d1b27")
@@ -235,10 +254,12 @@ def quote(text, author, style):
         d = ImageDraw.Draw(im)
         d.rectangle((0,0,1080,110), fill="#285756")
         label(im, (65,20,1015,90), "§ 14.   РЕЧЬ СОВРЕМЕННИКОВ", 44, "white", align="left")
-        label(im, (65,152,1015,237), author or "Неизвестный автор", 53, "#285756", align="left")
+        label(im, (65,152,1015,237), author or ("Незнакомка" if female else "Неизвестный автор"), 53, "#285756", align="left")
         label(im, (68,264,1012,583), f"«{text}»", 63, INK, "pt_serif", "left")
         d.line((65,627,1015,627), "#285756", 3)
-        label(im, (65,656,1015,772), "Вопросы к тексту. Что хотел сказать автор? Зачем он это сделал?", 37, "#285756", align="left")
+        questions = ("Что она хотела сказать? Зачем она это сделала?" if female
+                     else "Что он хотел сказать? Зачем он это сделал?")
+        label(im, (65,656,1015,772), "Вопросы к тексту. " + questions, 37, "#285756", align="left")
         label(im, (490,788,590,828), "147", 25)
     else:
         im = Image.new("RGB", (1080, 715), "#edf0f7")
@@ -246,7 +267,7 @@ def quote(text, author, style):
         d.rectangle((0,0,1080,93), fill="#566b99")
         label(im, (35,15,1045,77), "Форум   /   Обо всём   /   Нужен совет", 34, "white", align="left")
         d.rectangle((30,122,1050,676), fill="white", outline="#acbdd7", width=3)
-        label(im, (65,146,1015,213), author or "Гость", 41, "#495e98", align="left")
+        label(im, (65,146,1015,213), author or ("Гостья" if female else "Гость"), 41, "#495e98", align="left")
         label(im, (65,239,1015,515), text, 54, INK, "pt_serif", "left")
         d.line((65,552,1015,552), "#acbdd7", 2)
         label(im, (65,577,1015,641), "Сообщений: 1     •     Предупреждений: 12", 31, "#596d8d", align="left")
@@ -458,7 +479,7 @@ def render(spec, raw=None, backdrop=None):
             label(im,(74,110,1006,794),f'«{spec["text"]}»',96,"white","pt_serif",outline="#121117")
             label(im,(74,825,1006,984),spec["author"],57,"#fff2c3","script",outline="#121117")
         else:
-            im = quote(spec["text"], spec["author"], spec["style"])
+            im = quote(spec["text"], spec["author"], spec["style"], spec.get("form"))
     elif kind == "card":
         im = card(spec["text"], spec["wish"], photo, spec["style"], background)
     elif kind == "news":
@@ -479,7 +500,7 @@ def tile(atlas, index):
         return sheet.crop((x+4, y+4, x+side-4, y+side-4)).resize((1080, 1080), Image.Resampling.LANCZOS)
 
 
-def extra_quote(text, author, style):
+def extra_quote(text, author, style, female=False):
     if style < 16:
         im = tile("quotes", style - 7)
         if style == 9:
@@ -524,7 +545,7 @@ def extra_quote(text, author, style):
         for i in range(40):
             d.line((610-i,28,610-i,781), (162+2*i,146+2*i,121+2*i))
         im.paste(ImageOps.fit(tile("quotes",3),(378,455),centering=(.22,.5)), (114,109))
-        label(im,(74,610,530,727),author or "Автор неизвестен",49,INK,"pt_serif")
+        label(im,(74,610,530,727),author or ("Имя неизвестно" if female else "Автор неизвестен"),49,INK,"pt_serif")
         label(im,(671,70,1138,122),"ИЗ ЛИЧНОЙ ПЕРЕПИСКИ",25,"#7a5232")
         d.line((674,142,1139,142),"#7a5232",2)
         label(im,(670,191,1138,658),text,53,INK,"pt_serif")
@@ -539,7 +560,7 @@ def extra_quote(text, author, style):
         d.rounded_rectangle((36,270,1044,791),23,"white","#bdcfda",3)
         d.line([(72,333),(85,347),(108,315)],fill="#358551",width=8)
         label(im,(128,298,1007,371),"Лучший ответ",42,"#358551",align="left")
-        label(im,(70,390,1007,476),author or "Пользователь удалён",38,"#2865ae",align="left")
+        label(im,(70,390,1007,476),author or ("Пользовательница удалена" if female else "Пользователь удалён"),38,"#2865ae",align="left")
         label(im,(70,509,1007,748),text,51,INK,"roboto_condensed","left")
     return im
 

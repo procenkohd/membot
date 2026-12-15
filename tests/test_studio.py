@@ -141,6 +141,33 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.entry()["spec"]["text"], "да\n— Вася")
         self.assertEqual(studio.split_signature("— да?\n— нет"), ("— да?\n— нет", None))
 
+    async def test_quote_gender(self):
+        render_store.preferences(717, "quote", last=2)
+        await self.send("🏛 Цитата")
+        await self.send("я выехала\n— Саша")
+        first = self.entry()["spec"]
+        female = self.result("qform:").rsplit(":", 1)[0] + ":f"
+        await self.send(click=female)
+        self.assertEqual(self.entry()["spec"], dict(first, form="f"))
+        await self.send(click=female)
+        self.assertEqual(self.latest("answerCallbackQuery").text, "уже выбрано")
+        await self.send(click=self.result("style:"))
+        await self.send(click=self.result("prev:"))
+        self.assertEqual(self.entry()["spec"]["form"], "f")
+        await self.send(click=self.result("author:"))
+        await self.pick("skip")
+        self.assertEqual(self.entry()["spec"]["form"], "f")
+        await self.send(click=self.result("qform:"))
+        self.assertEqual(self.entry()["spec"]["form"], "m")
+        await self.send("🏛 Цитата")
+        await self.send("В шапке?\n— Мама")
+        self.assertNotIn("form", self.entry()["spec"])
+        self.assertEqual(art.quote_form("Мама"), "f")
+        self.assertEqual(art.quote_form("Батя"), "m")
+        self.assertEqual(art.quote_form("Мама", "m"), "m")
+        labels = [b.text for row in self.latest("editMessageReplyMarkup").reply_markup.inline_keyboard for b in row]
+        self.assertIn("✓ Произнесла", labels)
+
     async def test_typed_quote_and_cancel(self):
         await self.send(studio.BUTTON)
         await self.pick("news")
