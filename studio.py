@@ -39,6 +39,7 @@ OPTIONS = {
     "card": [(str(i), c[0]) for i, c in enumerate(art.CARDS)],
     "document": [(str(i), c[0]) for i, c in enumerate(art.DOCS)],
     "photo_optional": [("skip", "Без фото")],
+    "name": [("skip", "Без имени")],
     "author": [("skip", "Без имени")],
     "lead": [("skip", "Без лида")],
     "background": [("skip", "Вернуть шаблон")],
@@ -47,25 +48,30 @@ OPTIONS = {
 PROMPTS = {
     "mode": "что делаем?",
     "quote": "как увековечим?",
-    "news": "выбери редакцию. на картинке будет пометка «пародия».",
+    "news": "выбери редакцию.",
     "card": "по какому поводу поздравляем?",
     "document": "какую бумажку выдаём?",
-    "quote_text": "перешли сообщение или напиши цитату. имя из пересылки не добавляю.",
+    "quote_text": ("перешли сообщение или напиши цитату. имя из пересылки не добавляю.\n\n"
+                   "можно сразу подписать вручную. например\nя уже выехал\n— Серёга\n\n"
+                   "или нажми «👤 Указать автора» под готовой цитатой."),
     "author": "кто автор? напиши имя или оставь цитату без подписи.",
     "photo_optional": "пришли фото для рамки или нажми «Без фото».",
-    "news_photo": "пришли фото. заголовок можно написать прямо под ним или следующим сообщением. на картинке будет пометка «пародия».",
+    "news_photo": "пришли фото. заголовок можно написать прямо под ним или следующим сообщением.",
     "headline": "теперь напиши заголовок новости.",
     "lead": "напиши короткую подводку под заголовком или нажми «Без лида».",
     "body": "что написать в документе? первая строка — основной текст, ниже можно дописать пояснение.",
     "background": "пришли картинку для фона. текст останется на месте.",
     "overlay": "пришли подпись. одна строка — низ, две — верх и низ. минус уберёт подпись.",
     "change_photo": "пришли новое фото. подпись и оформление останутся.",
-    "name": "на чьё имя выписать? напиши имя или прозвище.",
+    "name": "на чьё имя выписать? напиши имя или нажми «Без имени».",
+    "own_doc": ("первая строка — название, ниже — текст. например\n\n"
+                "ПРОПУСК\nРазрешается пройти на кухню после полуночи.\nОбратно с бутербродом.\n\n"
+                "имя и фото можно добавить дальше."),
     "occasion": "первая строка — повод, вторая — пожелание (необязательно).",
     "degrade_photo": "пришли картинку, которую не жалко. оригинал останется в чате.",
 }
 LIMITS = {"quote_text": 350, "author": 60, "headline": 180, "name": 60, "occasion": 180,
-          "lead": 140, "body": 200, "overlay": 180}
+          "lead": 140, "body": 200, "own_doc": 261, "overlay": 180}
 
 
 class Studio(StatesGroup):
@@ -112,6 +118,15 @@ async def headline(spec, text):
     spec["history"] = [spec["lead"]]
 
 
+def split_signature(text):
+    """Only parse an explicit signature in a typed quote, never forwarded content."""
+    quote, _, line = text.rpartition("\n")
+    line = line.strip()
+    if quote.strip() and line.startswith(("— ", "– ", "- ")) and not quote.lstrip().startswith(("— ", "– ", "- ")):
+        return quote.strip(), line[2:].strip()
+    return text, None
+
+
 def result_kb(token, spec, submitted=False, starred=False):
     rows = []
     kind = spec["kind"]
@@ -133,7 +148,8 @@ def result_kb(token, spec, submitted=False, starred=False):
         rows.append([button("✏️ Изменить текст", f"{text_action}:{token}"),
                      button("🖼 Заменить фон", f"{bg_action}:{token}")])
         if kind == "quote":
-            rows.append([button("👤 Автор", f"author:{token}")])
+            author_label = "👤 Изменить автора" if spec.get("author") else "👤 Указать автора"
+            rows.insert(0, [button(author_label, f"author:{token}")])
         if kind in ("card", "document"):
             extra = [button("👤 Портрет", f"sphoto:{token}")]
             if kind == "document":
@@ -221,6 +237,8 @@ async def ask(message, state, step, spec, *, edit=None, page=0, replace=False):
     visible = options[page*limit:(page+1)*limit]
     buttons = [button(label, f"studio:{key}:{value}") for value, label in visible]
     rows = [buttons[i:i+cols] for i in range(0, len(buttons), cols)]
+    if step == "document":
+        rows.insert(0, [button("✍️ Свой документ", f"studio:{key}:own")])
     if step == "card":
         rows.insert(0, [button("🎲 Открытка дня", f"studio:{key}:daily"), button("✍️ Свой повод", f"studio:{key}:own")])
     nav = []
@@ -235,13 +253,16 @@ async def ask(message, state, step, spec, *, edit=None, page=0, replace=False):
     if step in ("card", "document") and field(step) in spec:
         prompt += ("\nдля обычной открытки — " if step == "card" and not spec.get("favorite") else "\nоформление — ") + STYLES[step][current(spec)] + ". его можно сменить под картинкой."
     if edit and step == "quote_text":
-        prompt = "пришли новую цитату. автор и оформление сохранятся."
+        prompt = "пришли новую цитату. если не добавишь строку «— Имя», оставлю прежнего автора."
     if edit and step == "headline":
         prompt = "пришли новый заголовок. к нему подберу новый лид."
     if step == "news_photo":
         prompt += " короткую подводку добавлю сам."
+    if edit and step == "own_doc":
+        prompt = ("пришли новое название и текст. имя и фото сохранятся. сейчас так\n\n"
+                  + "\n".join((spec["title"], spec["reason"], spec["detail"])).strip())
     if edit and step == "body":
-        _, _, reason, detail = art.DOCS[spec["style"]]
+        _, _, reason, detail = art.DOCS[spec.get("style", 0)]
         prompt += "\n\n" + spec.get("reason", reason) + "\n" + spec.get("detail", detail)
     if edit and step == "occasion":
         prompt += "\n\n" + spec["text"] + "\n" + spec["wish"]
@@ -393,6 +414,8 @@ def register(dp, main_kb, reset_state, render_image, find_render):
                 spec.update(text=title, wish=wish, preset=int(value))
                 spec.setdefault("style", int(value == "1"))
                 await ask(message, state, "photo_optional", spec)
+        elif step == "document" and value == "own":
+            await ask(message, state, "own_doc", spec)
         elif step in ("document", "news", "quote"):
             spec["style"] = int(value)
             next_step = {"document": "name", "news": "news_photo", "quote": "quote_text"}[step]
@@ -400,7 +423,12 @@ def register(dp, main_kb, reset_state, render_image, find_render):
                 next_step = "author"
             await ask(message, state, next_step, spec)
         else:
-            if step == "author":
+            if step == "name":
+                spec["name"] = ""
+                if not edit:
+                    await ask(message, state, "photo_optional", spec)
+                    return
+            elif step == "author":
                 spec["author"] = ""
             elif step == "lead":
                 spec["lead"] = ""
@@ -440,12 +468,33 @@ def register(dp, main_kb, reset_state, render_image, find_render):
                     return
                 await headline(spec, text)
         elif step in LIMITS:
+            if step == "quote_text" and not message.forward_origin:
+                text, author = split_signature(text)
+                if author is not None:
+                    if len(author) > LIMITS["author"]:
+                        await message.answer("имя автора слишком длинное. пришли цитату и имя ещё раз, имя до 60 символов.")
+                        return
+                    spec["author"] = author
             if not text or len(text) > LIMITS[step]:
                 await message.answer(f"{PROMPTS[step]} максимум {LIMITS[step]} символов.")
                 return
             if step == "quote_text":
                 spec["text"] = text
                 spec.setdefault("author", "")
+            elif step == "own_doc":
+                title, _, body = text.partition("\n")
+                if len(title.strip()) > 60 or len(body.strip()) > 200:
+                    await message.answer("название до 60 символов, текст до 200. пришли их заново.")
+                    return
+                spec["title"] = title.strip()
+                if not body.strip():
+                    await ask(message, state, "body", spec, edit=edit)
+                    return
+                reason, _, detail = body.strip().partition("\n")
+                spec.update(reason=reason.strip(), detail=detail.strip())
+                if not edit:
+                    await ask(message, state, "name", spec)
+                    return
             elif step == "name":
                 spec["name"] = text
                 if not edit:
@@ -461,6 +510,9 @@ def register(dp, main_kb, reset_state, render_image, find_render):
             elif step == "body":
                 reason, _, detail = text.partition("\n")
                 spec.update(reason=reason.strip(), detail=detail.strip())
+                if not edit:
+                    await ask(message, state, "name", spec)
+                    return
             elif step == "occasion":
                 spec.pop("holiday", None)
                 spec.pop("preset", None)
@@ -547,7 +599,7 @@ def register(dp, main_kb, reset_state, render_image, find_render):
             elif action == "slead" and kind == "news":
                 step = "lead"
             elif action == "body" and kind == "document":
-                step = "body"
+                step = "own_doc" if "title" in spec else "body"
             elif action == "overlay" and kind == "degrade":
                 step = "overlay"
             elif action == "author" and kind == "quote":

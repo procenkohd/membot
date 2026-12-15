@@ -305,8 +305,12 @@ def _paper(paper):
     return im
 
 
-def document(index, name, photo, paper=0, *, body=None, background=None):
-    _, title, reason, detail = DOCS[index]
+def document(index, name, photo, paper=0, *, body=None, background=None, title=None):
+    if title is None:
+        _, title, reason, detail = DOCS[index]
+    else:
+        title = title.upper()
+        reason, detail = "", ""
     if body is not None:
         reason, detail = body
     im = _paper(paper)
@@ -322,7 +326,7 @@ def document(index, name, photo, paper=0, *, body=None, background=None):
         ("#14352c","#123d36","#996a25"), ("#44291b","#5b2919","#805535"),
     )[paper]
     d = ImageDraw.Draw(im)
-    label(im, (248,145,1252,274), title, 145, heading, "serif", single_line=True)
+    label(im, (248,145,1252,274), title, 145, heading, "serif", single_line=len(title) <= 23)
     for x1,x2 in ((455,720),(780,1045)):
         d.line((x1,310,x2,310), gold, 3)
     d.polygon([(730,310),(750,300),(770,310),(750,320)],fill=gold)
@@ -330,10 +334,14 @@ def document(index, name, photo, paper=0, *, body=None, background=None):
     left, right = (472,1310) if photo else (193,1307)
     if photo:
         _portrait(im, photo, (182,390,438,646), gold)
-    label(im,(left,346,right,397), "НАГРАЖДАЕТСЯ" if award else "НА ИМЯ",37,ink,"serif")
-    label(im,(left,417,right,535),name,94,heading,"serif")
-    label(im,(left,552,right,648),reason,58,ink,"serif")
-    label(im,(left,661,right,736),detail,35,ink,"pt_serif")
+    if name:
+        label(im,(left,346,right,397), "НАГРАЖДАЕТСЯ" if award else "НА ИМЯ",37,ink,"serif")
+        label(im,(left,417,right,535),name,94,heading,"serif")
+    start = 552 if name else 370
+    split = 648 if name else 565
+    label(im,(left,start,right,split if detail else 736),reason,58 if name else 78,ink,"serif")
+    if detail:
+        label(im,(left,split+13,right,736),detail,35 if name else 46,ink,"pt_serif")
     d.line((366,784,1134,784),gold,2)
     label(im,(361,804,747,868),"Председатель комиссии",29,ink,"pt_serif")
     label(im,(760,792,1140,878),"Никеланджело",42,heading,"script")
@@ -370,9 +378,7 @@ def news(text, photo, style, lead=""):
         im = Image.new("RGB", (1080, 1230), "#0e1720")
         d = ImageDraw.Draw(im)
         d.rounded_rectangle((36, 34, 1044, 1196), 38, fill=bg)
-        label(im, (75, 58, 774, 115), "Чат подъезда  •  СРОЧНО", 43, "#71cffb", face, "left")
-        d.rounded_rectangle((810, 57, 1008, 116), 16, fill=accent)
-        label(im, (818, 64, 1000, 107), "ПАРОДИЯ", 31, fg)
+        label(im, (75, 58, 1004, 115), "Чат подъезда  •  СРОЧНО", 43, "#71cffb", face, "left")
         im.paste(_news_photo(photo, (988, 621)), (46, 144))
         _headline(im, (76, 790, 1004, 1076), text, lead, 67, fg, face, "left")
         d.rounded_rectangle((74, 1104, 250, 1172), 34, fill="#293d50")
@@ -382,8 +388,7 @@ def news(text, photo, style, lead=""):
     im = Image.new("RGB", (1080, 1150), bg)
     d = ImageDraw.Draw(im)
     d.rectangle((0,0,1080,103), fill=accent)
-    label(im, (36,13,824,90), masthead, 50, "white", face, "left")
-    label(im, (844,23,1050,80), "ПАРОДИЯ", 32, "white")
+    label(im, (36,13,1044,90), masthead, 50, "white", face)
     if style == 2:
         photo = ImageOps.grayscale(photo).convert("RGB")
     im.paste(_news_photo(photo, (1080, 683)), (0, 104))
@@ -460,8 +465,8 @@ def render(spec, raw=None, backdrop=None):
         im = news(spec["text"], photo, spec["style"], spec.get("lead", ""))
     elif kind == "document":
         body = (spec["reason"], spec["detail"]) if "reason" in spec else None
-        im = document(spec["style"], spec["name"], photo, spec.get("paper", 0),
-                      body=body, background=background)
+        im = document(spec.get("style"), spec["name"], photo, spec.get("paper", 0),
+                      body=body, background=background, title=spec.get("title"))
     else:
         raise ValueError(kind)
     return degrade(im, spec["level"]) if spec.get("level") else _jpeg(im)
@@ -545,7 +550,7 @@ def extra_news(text, photo, style, lead):
     if style == 5:
         label(im,(48,39,1032,180),"Сельская новь",134,INK,"pt_serif")
         d.line((38,200,1042,200),INK,6)
-        label(im,(44,213,813,258),"ГАЗЕТА СЕЛА НИЖНИЕ ПЫЖИ   •   № 48",32,INK,"oswald","left")
+        label(im,(44,213,1036,258),"ГАЗЕТА СЕЛА НИЖНИЕ ПЫЖИ   •   № 48",32,INK,"oswald")
         im.paste(_news_photo(photo.convert("L").convert("RGB"),(996,556)),(42,280))
         d.line((42,852,1038,852),INK,3)
         _headline(im,(52,879,1028,1170),text, lead, 87,INK,"pt_serif")
@@ -554,7 +559,7 @@ def extra_news(text, photo, style, lead):
         d.rounded_rectangle((24,23,1056,1197),38,"white")
         d.ellipse((54,58,164,168),fill="#3380c6")
         label(im,(60,70,158,156),"П",62,"white")
-        label(im,(191,49,827,112),"Подслушано в гаражах",46,"#204e7c",align="left")
+        label(im,(191,49,1020,112),"Подслушано в гаражах",46,"#204e7c",align="left")
         label(im,(194,118,658,163),"сегодня в 15:43",30,"#758497",align="left")
         _headline(im,(56,222,1024,462),text, lead, 57,INK,"roboto_condensed","left")
         im.paste(_news_photo(photo,(1000,565)),(40,497))
@@ -568,7 +573,7 @@ def extra_news(text, photo, style, lead):
     elif style == 7:
         d.rectangle((0,0,1080,1220),"#ffe41a")
         d.rectangle((0,0,1080,156),"#d10219")
-        label(im,(28,7,811,147),"ВОТ ЭТО ДА!",115,"white","oswald",outline="#51111a")
+        label(im,(28,7,1052,147),"ВОТ ЭТО ДА!",115,"white","oswald",outline="#51111a")
         im.paste(_news_photo(photo,(1080,682)),(0,157))
         d.ellipse((451,292,803,644),outline="red",width=15)
         d.polygon([(32,301),(308,425),(277,359),(451,485),(231,517),(294,466),(26,361)],fill="red",outline="white",width=6)
@@ -592,9 +597,6 @@ def extra_news(text, photo, style, lead):
         label(im,(37,728,1041,786),sub,40,"white","oswald","left")
         d.rectangle((0,800,1080,1220),main)
         _headline(im,(46,833,1034,1171),text, lead, 83,"white","roboto_condensed","left")
-    y = {5: 203, 8: 76, 10: 222}.get(style, 46)
-    d.rounded_rectangle((834,y,1040,y+65),9,fill="#0b1628",outline="white",width=2)
-    label(im,(839,y+5,1035,y+57),"ПАРОДИЯ",32,"white")
     return im
 
 

@@ -121,6 +121,26 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         await self.send(click=old)
         self.assertTrue(self.latest("answerCallbackQuery").show_alert)
 
+    async def test_plaque_author(self):
+        render_store.preferences(717, "quote", last=2)
+        await self.send("🏛 Цитата")
+        await self.send("я выехал\n— Вася")
+        spec = self.entry()["spec"]
+        self.assertEqual((spec["style"], spec["text"], spec["author"]), (2, "я выехал", "Вася"))
+        self.assertEqual(self.buttons("editMessageReplyMarkup")[0], self.result("author:"))
+        await self.send(click=self.result("author:"))
+        await self.pick("skip")
+        self.assertEqual(self.entry()["spec"]["author"], "")
+        await self.send(click=self.result("author:"))
+        await self.send("Пётр")
+        self.assertEqual(self.entry()["spec"]["author"], "Пётр")
+        await self.send("🏛 Цитата")
+        await self.send("да\n— Вася", forward_origin={
+            "type": "hidden_user", "sender_user_name": "А", "date": 100})
+        self.assertEqual(self.entry()["spec"]["author"], "")
+        self.assertEqual(self.entry()["spec"]["text"], "да\n— Вася")
+        self.assertEqual(studio.split_signature("— да?\n— нет"), ("— да?\n— нет", None))
+
     async def test_typed_quote_and_cancel(self):
         await self.send(studio.BUTTON)
         await self.pick("news")
@@ -369,6 +389,32 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         await self.send(click=self.result("slead:"))
         await self.pick("skip")
         self.assertEqual(self.entry()["spec"]["lead"], "")
+
+    async def test_free_document_flow(self):
+        await self.send("📜 Документ")
+        await self.pick("own")
+        await self.send("Я"*61+"\nТекст")
+        self.assertIn("60", self.latest("sendMessage").text)
+        await self.send("Пропуск\nНа кухню после полуночи\nБез права на салат")
+        await self.pick("skip")
+        await self.pick("skip")
+        self.assertEqual(self.entry()["spec"], dict(kind="document", title="Пропуск", paper=0,
+            name="", reason="На кухню после полуночи", detail="Без права на салат"))
+        await self.send(click=self.result("style:"))
+        await self.send(click=self.result("stext:"))
+        await self.send("Вася")
+        await self.send(click=self.result("body:"))
+        await self.send("Указ")
+        await self.send("Чайник поставить")
+        spec = self.entry()["spec"]
+        self.assertEqual((spec["title"], spec["reason"], spec["name"], spec["paper"]), ("Указ", "Чайник поставить", "Вася", 1))
+        await self.send("📜 Документ")
+        await self.pick("own")
+        await self.send("Справка")
+        await self.send("Здесь был кот")
+        await self.send("Василий")
+        await self.send(photo=self.photo)
+        self.assertEqual(self.entry()["spec"]["photo"], "src")
 
     async def test_document_body_and_custom_bg(self):
         await self.send("📜 Документ")
