@@ -137,8 +137,10 @@ class SubscriptionGateMiddleware(BaseMiddleware):
                 await event.message.answer(text, reply_markup=subscribe_kb())
             else:
                 mode = shared_mode(event.text) if not event.forward_origin else None
-                if not event.forward_origin and event.chat.type == "private":
-                    url = video_flow.find_link(event.text) if data.get("raw_state") is None else None
+                if event.chat.type == "private" and (
+                    not event.forward_origin or data["handler"].flags.get("video_subscriber")
+                ):
+                    url = video_flow.message_link(event) if data.get("raw_state") is None else None
                     if url:
                         mode = "video_" + video_flow.keep(user.id, url).key
                         text = "ссылку вижу. подпишись на канал и нажми «Проверить» — продолжу скачивание."

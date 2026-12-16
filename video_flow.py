@@ -33,14 +33,17 @@ HINT = (
     "🎥 есть видео на телефоне? пришли его сюда — сделаю кружок или видеомем."
 )
 HELP = (
-    HINT + "\n\nесли есть несколько вариантов, предложу качество. один — пришлю сразу. "
+    HINT
+    + "\n\nможно просто скопировать ссылку из «Поделиться».\nесли есть несколько вариантов, предложу качество. один — пришлю сразу. "
     "под видео можно сделать мем со своей подписью.\n"
     "кружок — до минуты с начала, квадрат по центру. по ссылке — до 49 МБ, из Telegram — до 20 МБ.\n"
     "присылай открытые ролики, которые можно скачивать."
 )
 ERRORS = {
     "upload": "бот может забрать из Telegram видео до 20 МБ. пришли файл поменьше или ссылку на ролик.",
-    "link": "пришли одну прямую ссылку на видео из YouTube, Instagram, TikTok или ВК.",
+    "link": "пришли ссылку на один ролик из YouTube, Instagram, TikTok или ВК. подойдёт и из «Поделиться».",
+    "short": "не удалось раскрыть короткую ссылку. открой ролик в браузере и пришли адрес из верхней строки.",
+    "many": "вижу несколько ссылок. пришли один ролик за раз.",
     "large": "файл слишком большой для Telegram. выбери качество пониже или пришли ролик покороче.",
     "live": "эфир пока не скачать. пришли ссылку на готовую запись.",
     "playlist": "нужна ссылка на один ролик, без альбома или плейлиста.",
@@ -98,15 +101,38 @@ def lookup(uid, key):
         return item
 
 
-def find_link(text):
-    text = (text or "").strip()
-    links = re.findall(r"https?://[^\s<>]+", text, re.IGNORECASE)
-    if not links and text and not re.search(r"\s", text):
-        links = ["https://" + text]
-    if len(links) == 1:
-        url = links[0].rstrip('.,!?)»"')
-        if platform(url):
-            return url
+_LINK = re.compile(r"https?://[^\s<>]+|(?<![\w@./:-])(?:[\w-]+\.)+[a-z]{2,}/[^\s<>]+", re.IGNORECASE)
+
+
+def _urls(text, entities=()):
+    text = (text or "").replace("\u200b", "").replace("\ufeff", "")
+    urls = [e.url for e in entities or () if e.type == "text_link" and e.url]
+    for match in _LINK.finditer(text):
+        link = match.group().rstrip(".,!?)»\"'…;:]}")
+        urls.append(link if "://" in link else "https://" + link)
+    return urls
+
+
+def find_link(text, entities=()):
+    urls = _urls(text, entities)
+    if len(urls) == 1 and platform(urls[0]):
+        return urls[0]
+
+
+def message_link(message):
+    if message.text:
+        return find_link(message.text, message.entities)
+    if message.photo and message.caption:
+        return find_link(message.caption, message.caption_entities)
+
+
+def _video_request(message):
+    if message_link(message):
+        return True
+    if message.forward_origin or not message.text:
+        return False
+    urls = _urls(message.text, message.entities)
+    return message.text.lstrip().lower().startswith(("https://", "http://")) or any(map(platform, urls))
 
 
 def button(item, action, label):
@@ -230,6 +256,8 @@ async def process(message, item, status, kind, layout=None):
                 folder = Path(tmp)
                 if kind == "inspect":
                     info = await worker(folder, item, kind)
+                    if info.get("resolved_url") and platform(info["resolved_url"]) == item.site:
+                        item.url = canonical(info["resolved_url"])
                     item.sizes, item.title, item.duration = info["sizes"], info["title"], info["duration"]
                     choices = [q for q in item.sizes if q.isdigit()]
                     if len(choices) != 1:
@@ -309,14 +337,14 @@ def register(dp, main_kb, reset_state):
     @dp.message(
         StateFilter(None),
         F.chat.type == "private",
-        ~F.forward_origin,
-        lambda m: bool(find_link(m.text)) or (m.text or "").strip().startswith(("https://", "http://")),
+        _video_request,
         flags={"video_subscriber": True},
     )
     async def incoming(message):
-        url = find_link(message.text)
+        url = message_link(message)
         if not url:
-            await message.answer(ERRORS["link"])
+            many = len(_urls(message.text, message.entities)) > 1
+            await message.answer(ERRORS["many" if many else "link"])
             return
         await enqueue(message, keep(message.from_user.id, url))
 

@@ -3,88 +3,16 @@
 import ipaddress
 import json
 import math
-import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+
+from video_links import MediaError, canonical, platform, resolve
 
 SITES = {"yt": "YouTube", "ig": "Instagram", "tt": "TikTok", "vk": "ВКонтакте"}
 LIMIT = 49_000_000  # leave room below the hosted Bot API limit
 SOURCE_LIMIT = 90_000_000
-
-
-class MediaError(Exception):
-    pass
-
-
-def platform(url):
-    """Only specific public video routes. Never pass arbitrary input to the generic extractor."""
-    if not url or len(url) > 2048 or re.search(r"[\s\\\x00-\x1f]", url):
-        return None
-    try:
-        u = urlsplit(url)
-        host = u.hostname
-    except ValueError:
-        return None
-    if u.scheme not in ("https", "http") or not host or u.netloc.lower() != host:
-        return None
-    path = u.path.rstrip("/")
-    if host in ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"):
-        if path == "/watch" and re.fullmatch(r"[\w-]{11}", parse_qs(u.query).get("v", [""])[0], re.ASCII):
-            return "yt"
-        if re.fullmatch(r"/(?:shorts|embed|live)/[\w-]{11}", path, re.ASCII):
-            return "yt"
-    if host in ("youtu.be", "www.youtu.be") and re.fullmatch(r"/[\w-]{11}", path, re.ASCII):
-        return "yt"
-    if host in ("instagram.com", "www.instagram.com", "m.instagram.com") and re.fullmatch(
-        r"/(?:[\w.]+/)?(?:reel|reels|p|tv)/[\w-]+", path
-    ):
-        return "ig"
-    if host in ("vm.tiktok.com", "vt.tiktok.com") and re.fullmatch(r"/[\w-]+", path):
-        return "tt"
-    if host in ("tiktok.com", "www.tiktok.com", "m.tiktok.com") and re.fullmatch(
-        r"/(?:@[^/]+/video/\d+|t/[\w-]+|v/\d+\.html)", path
-    ):
-        return "tt"
-    if host in (
-        "vk.com",
-        "m.vk.com",
-        "www.vk.com",
-        "vk.ru",
-        "vkvideo.ru",
-        "www.vkvideo.ru",
-        "m.vkvideo.ru",
-    ) and (
-        re.fullmatch(r"/(?:video|clip)-?\d+_\d+", path)
-        or re.match(r"^(?:video|clip)-?\d+_\d+(?:/|$)", parse_qs(u.query).get("z", [""])[0])
-    ):
-        return "vk"
-    return None
-
-
-def canonical(url):
-    site = platform(url)
-    if not site:
-        raise MediaError("link")
-    u = urlsplit(url)
-    if site == "vk":
-        item = parse_qs(u.query).get("z", [""])[0].split("/")[0]
-        if not re.fullmatch(r"(?:video|clip)-?\d+_\d+", item):
-            item = u.path.strip("/")
-        return "https://vk.com/" + item
-    if site == "yt":
-        vid = (
-            parse_qs(u.query)["v"][0] if u.path.rstrip("/") == "/watch" else u.path.rstrip("/").split("/")[-1]
-        )
-        return "https://www.youtube.com/watch?v=" + vid
-    if site == "ig":
-        # The mobile app also shares /username/reel/<shortcode> URLs.
-        route, code = u.path.strip("/").split("/")[-2:]
-        return f"https://www.instagram.com/{'reel' if route == 'reels' else route}/{code}/"
-    host = u.hostname if u.hostname in ("vm.tiktok.com", "vt.tiktok.com") else "www.tiktok.com"
-    return u._replace(scheme="https", netloc=host, query="", fragment="").geturl()
 
 
 def public_connect(event, args):
@@ -171,13 +99,15 @@ def options(info):
     return choices, duration
 
 
-def convert(paths, kind, copy_video=False, title=None):
+def convert(paths, kind, copy_video=False, title=None, section=None):
     import imageio_ffmpeg
 
     exe = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
     output = Path("result.m4a" if kind == "audio" else "result.mp4")
     cmd = [exe, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-filter_threads", "1"]
     for path in paths:
+        if section:
+            cmd += ["-ss", str(section[0]), "-t", str(section[1])]
         cmd += [
             "-protocol_whitelist",
             "file,pipe",
@@ -223,7 +153,7 @@ def convert(paths, kind, copy_video=False, title=None):
         cmd += ["-map", f"{len(paths) - 1}:a:0?"]
         if kind == "note":
             cmd += ["-t", "60", "-vf", r"crop=min(iw\,ih):min(iw\,ih),scale=480:480,setsar=1,fps=30"]
-        if copy_video and not title and kind != "note":
+        if copy_video and not title and not section and kind != "note":
             cmd += ["-c:v", "copy"]
         else:
             if kind != "note" and not title:
@@ -274,7 +204,7 @@ def run(url, kind, layout=None, text=None):
     from yt_dlp.downloader.http import HttpFD
     from yt_dlp.utils import DownloadError
 
-    url = canonical(url)
+    url = resolve(url)
 
     def progress(status):
         if (status.get("downloaded_bytes") or 0) > SOURCE_LIMIT:
@@ -299,14 +229,46 @@ def run(url, kind, layout=None, text=None):
         "hls_prefer_native": True,
         "outtmpl": "stream-%(autonumber)s.bin",
         "format": "best/bestvideo",
-        "allowed_extractors": ["youtube", "instagram", "tiktok", "vm[.]tiktok", "vk"],
+        "allowed_extractors": [
+            "youtube",
+            "youtube:clip",
+            "vk:wallpost",
+            "instagram",
+            "instagram:story",
+            "tiktok",
+            "vm[.]tiktok",
+            "vk",
+        ],
     }
     try:
         with YoutubeDL(params) as ydl:
+            if url.startswith("https://vk.com/wall"):
+                post = ydl.extract_info(url, download=False, process=False)
+                videos = set()
+                for entry in (post or {}).get("entries") or []:
+                    if platform(entry.get("url")) == "vk":
+                        video = canonical(entry["url"])
+                        if video.startswith(("https://vk.com/video", "https://vk.com/clip")):
+                            videos.add(video)
+                if len(videos) != 1:
+                    raise MediaError("playlist" if videos else "missing")
+                url = videos.pop()
             info = ydl.extract_info(url, download=False)
+            if not info:
+                raise MediaError("missing")
+            if platform(url) == "tt" and platform(info.get("webpage_url")) == "tt":
+                url = canonical(info["webpage_url"])
+            section = None
+            if url.startswith("https://www.youtube.com/clip/"):
+                start, end = info.get("section_start"), info.get("section_end")
+                if start is None or end is None or not 0 <= start < end:
+                    raise MediaError("missing")
+                section = (start, end - start)
+                info["duration"] = section[1]
             choices, duration = options(info)
             if kind == "inspect":
                 return {
+                    "resolved_url": url,
                     "title": " ".join((info.get("title") or "Видео").split())[:110],
                     "duration": duration,
                     "sizes": {k: sum(size(f, duration) for f in fs) for k, fs in choices.items()},
@@ -344,12 +306,16 @@ def run(url, kind, layout=None, text=None):
                 if layout
                 else None
             )
-            convert(paths, kind, avc(f), title)
+            convert(paths, kind, avc(f), title, section)
             return {"ok": True}
     except DownloadError as exc:
         cause = str(exc).lower()
         if any(s in cause for s in ("login", "log in", "sign in", "private", "cookies", "not a bot")):
             raise MediaError("access") from None
+        if url.startswith(
+            ("https://vm.tiktok.com/", "https://vt.tiktok.com/", "https://www.tiktok.com/t/")
+        ) and ("no suitable extractor" in cause or "unsupported url" in cause):
+            raise MediaError("short") from None
         raise MediaError("missing") from None
 
 

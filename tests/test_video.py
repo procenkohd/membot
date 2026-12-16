@@ -15,6 +15,7 @@ from aiogram.types import Message, Update
 
 import bot
 import video_flow as flow
+import video_links as links
 import video_worker as worker
 
 LINK = "https://youtu.be/BaW_jenozKc?si=x"
@@ -50,12 +51,139 @@ class Formats(unittest.TestCase):
             "file:///etc/hosts",
             "https://instagram.com.example/reel/321",
             "https://youtube.com/playlist?list=a",
-            "https://vk.com/wall-33_45",
+            "https://vk.com/wall-33",
         ]:
             self.assertFalse(flow.find_link(bad))
         for private in ["127.0.0.1", "::ffff:192.168.1.1", "::1", "169.254.169.254", "10.0.0.10"]:
             with self.assertRaises(OSError):
                 worker.public_connect("socket.connect", (None, (private, 443)))
+
+    def test_share_formats(self):
+        yt = "https://www.youtube.com/watch?v=BaW_jenozKc"
+        reel = "https://www.instagram.com/reel/ABC123/"
+        tiktok = "https://www.tiktok.com/share/video/123"
+        vk = "https://vk.com/video-12_34"
+        for raw, expected in (
+            ("www.instagram.com/share/Abcd12345?igsh=test", "https://www.instagram.com/share/Abcd12345"),
+            ("instagram.com/share/reel/Abc1/", "https://www.instagram.com/share/reel/Abc1"),
+            ("m.instagram.com/name.a/reels/ABC123/?igsh=x", reel),
+            ("instagr.am/reel/ABC123/embed/captioned/", reel),
+            ("instagram.com/stories/my.name/1234/", "https://www.instagram.com/stories/my.name/1234/"),
+            ("youtu.be/BaW_jenozKc?t=1", yt),
+            ("m.youtube.com/live/BaW_jenozKc?feature=shared", yt),
+            ("music.youtube.com/watch?list=x&v=BaW_jenozKc", yt),
+            ("youtube-nocookie.com/embed/BaW_jenozKc", yt),
+            ("www.youtube.com/attribution_link?u=%2Fwatch%3Fv%3DBaW_jenozKc", yt),
+            ("youtube.com/clip/Abcd-123?si=2", "https://www.youtube.com/clip/Abcd-123"),
+            ("m.tiktok.com/v/123.html", tiktok),
+            ("www.tiktok.com/embed/v2/123", tiktok),
+            ("www.tiktokv.com/share/video/123/", tiktok),
+            ("tiktok.com/player/v1/123/", tiktok),
+            ("vt.tiktok.com/Z123/?lang=en", "https://vt.tiktok.com/Z123/"),
+            ("m.tiktok.com/t/Z123", "https://www.tiktok.com/t/Z123/"),
+            ("vk.cc/abc12", "https://vk.cc/abc12"),
+            ("vk.ru/wall-33_45", "https://vk.com/wall-33_45"),
+            ("m.vkvideo.ru/video-12_34?share=true", vk),
+            ("vk.com/feed?z=video-12_34%2Fclub1", vk),
+            ("vk.ru/clips?w=clip-12_34", "https://vk.com/clip-12_34"),
+            (
+                "vkvideo.ru/video_ext.php?id=34&oid=-12&hash=ab1&hd=1",
+                "https://vk.com/video_ext.php?oid=-12&id=34&hash=ab1",
+            ),
+        ):
+            with self.subTest(raw=raw):
+                url = flow.find_link("вот он → «" + raw + "»")
+                self.assertEqual(links.canonical(url), expected)
+                self.assertEqual(links.canonical(expected), expected)
+        for url in (
+            "https://youtube.com/redirect?q=https://example.com/abc",
+            "https://instagram.com/share/reel/a/b",
+            "https://vk.cc/a/b",
+            "https://www.instagram.com/stories/highlights/123/",
+            "https://instagram.com/reels/audio/123",
+            "https://www.youtube.com/attribution_link?u=%2F%2Ftest.invalid%2Fwatch%3Fv%3DBaW_jenozKc",
+        ):
+            self.assertIsNone(flow.find_link(url))
+
+    def test_short_resolver(self):
+        url = "https://www.instagram.com/share/test"
+        with patch.object(links, "_redirect", side_effect=["/share/reel/123/", "/person/reel/ABC/?igsh=x"]):
+            self.assertEqual(links.resolve(url), "https://www.instagram.com/reel/ABC/")
+        with patch.object(links, "_redirect", return_value="https://vkvideo.ru/clip-33_1"):
+            self.assertEqual(links.resolve("https://vk.cc/abc"), "https://vk.com/clip-33_1")
+        for bad in [
+            url,
+            "/login",
+            "//localhost/reel/foo",
+            "https://vk.cc/a",
+            "https://www.instagram.com.evil/reel/abc",
+        ]:
+            with patch.object(links, "_redirect", return_value=bad) as redirect:
+                with self.assertRaisesRegex(worker.MediaError, "short"):
+                    links.resolve(url)
+                redirect.assert_called_once()
+        with (
+            patch.object(links, "_redirect", return_value="/accounts/login/?next=/reel/abc"),
+            self.assertRaisesRegex(worker.MediaError, "access"),
+        ):
+            links.resolve(url)
+
+    def test_tiktok_expired_and_resolved(self):
+        from yt_dlp.utils import DownloadError
+
+        short = "https://vm.tiktok.com/Abcd/"
+        direct = "https://www.tiktok.com/@a/video/123"
+        with (
+            patch(
+                "yt_dlp.YoutubeDL.YoutubeDL.extract_info",
+                side_effect=DownloadError("No suitable extractor found"),
+            ),
+            self.assertRaisesRegex(worker.MediaError, "short"),
+        ):
+            worker.run(short, "inspect")
+        info = {
+            "url": "x",
+            "protocol": "https",
+            "height": 360,
+            "width": 640,
+            "webpage_url": direct + "?lang=ru",
+        }
+        with patch("yt_dlp.YoutubeDL.YoutubeDL.extract_info", return_value=info):
+            self.assertEqual(worker.run(short, "inspect")["resolved_url"], direct)
+
+    def test_clip_time_range(self):
+        url = "https://www.youtube.com/clip/UgytZKpehg-hEMBSn3F4AaABCQ"
+        info = {
+            "url": "x",
+            "protocol": "https",
+            "height": 360,
+            "width": 640,
+            "duration": 300,
+            "section_start": 2,
+            "section_end": 8.5,
+        }
+        with patch("yt_dlp.YoutubeDL.YoutubeDL.extract_info", return_value=info):
+            self.assertEqual(worker.run(url, "inspect")["duration"], 7)
+        with (
+            patch("yt_dlp.YoutubeDL.YoutubeDL.extract_info", return_value={"duration": 300}),
+            self.assertRaisesRegex(worker.MediaError, "missing"),
+        ):
+            worker.run(url, "inspect")
+
+    def test_single_video_wall(self):
+        video = "https://vk.com/video-1_2"
+        entries = [{"url": video}, {"url": "https://example.com/x.mp3"}]
+        info = {"url": "x", "protocol": "https", "height": 360, "width": 640}
+        with patch("yt_dlp.YoutubeDL.YoutubeDL.extract_info", side_effect=[{"entries": entries}, info]):
+            self.assertEqual(worker.run("https://vk.com/wall-33_45", "inspect")["resolved_url"], video)
+        with (
+            patch(
+                "yt_dlp.YoutubeDL.YoutubeDL.extract_info",
+                return_value={"entries": entries + [{"url": "https://vk.com/video-1_3"}]},
+            ),
+            self.assertRaisesRegex(worker.MediaError, "playlist"),
+        ):
+            worker.run("https://vk.com/wall-33_45", "inspect")
 
     def test_qualities_include_audio_size_and_handle_portrait(self):
         vf = {
@@ -155,6 +283,31 @@ class Flows(unittest.IsolatedAsyncioTestCase):
 
     def actions(self, name="sendMessage"):
         return [b.callback_data for row in self.last(name).reply_markup.inline_keyboard for b in row]
+
+    async def test_share_button_to_download(self):
+        direct = "https://www.instagram.com/reel/ABCDE/"
+        self.meta["resolved_url"] = direct
+        hidden = {
+            "type": "text_link",
+            "url": "https://www.instagram.com/share/Short123",
+            "offset": 0,
+            "length": 4,
+        }
+        self.sub.return_value = False
+        await self.send("вот!", entities=[hidden])
+        self.worker.assert_not_called()
+        resume = self.actions()[-1]
+        self.sub.return_value = True
+        await self.send(click=resume)
+        await self.send(click=self.actions("editMessageText")[0])
+        self.assertEqual(self.worker.call_args.args[1].url, direct)
+        self.record.assert_any_call(310, "download:ig")
+        await self.send(LINK + " " + direct)
+        self.assertEqual(self.last().text, flow.ERRORS["many"])
+
+    async def test_forwarded_video_link(self):
+        await self.send(LINK, forward_origin={"type": "user", "date": 123, "sender_user": self.user})
+        self.assertTrue(self.actions("editMessageText")[0].endswith(":720"))
 
     async def test_link_gate_then_pick(self):
         self.sub.return_value = False
