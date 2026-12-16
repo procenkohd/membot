@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from aiogram import F
@@ -22,7 +22,7 @@ from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarku
 
 import ui
 import usage_stats
-from video_caption import LAYOUTS, MAX_TEXT
+from video_caption import BACKGROUNDS, LAYOUTS, MAX_TEXT
 from video_worker import LIMIT, SITES, MediaError, canonical, platform
 
 log = logging.getLogger(__name__)
@@ -75,6 +75,7 @@ class Session:
     duration: int = 0
     text: str = ""
     quality: str = ""
+    background: str = "dark"
 
     @property
     def site(self):
@@ -139,6 +140,18 @@ def button(item, action, label):
     return InlineKeyboardButton(text=label, callback_data=f"vid:{item.key}:{action}")
 
 
+def caption_keyboard(item, background="dark"):
+    rows = [
+        [
+            button(item, "bg." + key, ("✓ " if key == background else "") + label)
+            for key, label in BACKGROUNDS.items()
+        ]
+    ]
+    for pair in (("top", "bottom"), ("bands", "vertical")):
+        rows.append([button(item, f"{key}.{background}", LAYOUTS[key]) for key in pair])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def keyboard(item, sent=None):
     rows = []
     if not sent:
@@ -161,7 +174,13 @@ def keyboard(item, sent=None):
 
 
 async def worker(folder, item, kind, layout=None):
-    command = {"url": item.url, "kind": kind, "layout": layout, "text": item.text if layout else None}
+    command = {
+        "url": item.url,
+        "kind": kind,
+        "layout": layout,
+        "text": item.text if layout else None,
+        "background": item.background,
+    }
     env = {
         "PATH": os.environ.get("PATH", os.defpath),
         "HOME": str(folder),
@@ -391,11 +410,23 @@ def register(dp, main_kb, reset_state):
             await state.set_state(Editing.caption)
             await state.update_data(video_key=key, video_quality=action[4:])
             await callback.message.answer(
-                f"напиши подпись к видео, до {MAX_TEXT} символов", reply_markup=ui.cancel_kb
+                f"напиши подпись к видео, до {MAX_TEXT} символов. можно с эмодзи и переносами строк.",
+                reply_markup=ui.cancel_kb,
             )
-        elif action in LAYOUTS and item.text:
+        elif item.text and (action.startswith("bg.") or action.partition(".")[0] in LAYOUTS):
+            layout, _, background = action.partition(".")
+            background = background or "dark"
+            if background not in BACKGROUNDS:
+                await callback.answer("выбери фон заново")
+                return
             await callback.answer()
-            await enqueue(callback.message, item, item.quality, action)
+            if layout == "bg":
+                markup = caption_keyboard(item, background)
+                if callback.message.reply_markup != markup:
+                    await callback.message.edit_reply_markup(reply_markup=markup)
+                return
+            # Snapshot the choice so later taps cannot change a queued render.
+            await enqueue(callback.message, replace(item, background=background), item.quality, layout)
         elif action in item.sizes:
             await callback.answer()
             await enqueue(callback.message, item, action)
@@ -422,11 +453,9 @@ def register(dp, main_kb, reset_state):
         edit = keep(item.uid, item.url, item.file_id)
         edit.text, edit.quality = text, data["video_quality"]
         edit.sizes, edit.title = item.sizes, item.title
-        rows = [
-            [button(edit, k, LAYOUTS[k]) for k in pair] for pair in (("top", "bottom"), ("bands", "vertical"))
-        ]
         await message.answer("подпись принял", reply_markup=main_kb)
         await message.answer(
-            "куда поставить текст?\nна полях — над видео. в 9:16 — сверху, весь кадр останется.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+            "выбери фон под текстом, затем нажми, куда поставить подпись.\n"
+            "на верхнем поле и в 9:16 подпись будет над видео.",
+            reply_markup=caption_keyboard(edit),
         )

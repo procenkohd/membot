@@ -100,7 +100,7 @@ def _lines(text, font, size, width):
         yield line
 
 
-def label(im, box, text, size, color=INK, face="rubik", align="center", outline=None, *, single_line=False):
+def label(im, box, text, size, color=INK, face="rubik", align="center", outline=None, *, single_line=False, keep_breaks=False):
     """Fit actual ink bounds, including accents, emoji and long words, into the box."""
     if not text.strip():
         return
@@ -119,7 +119,11 @@ def label(im, box, text, size, color=INK, face="rubik", align="center", outline=
         stroke = max(1, px // 23) if outline else 0
         gap = max(2, px // 5)
         rows = []
-        lines = [text] if single_line else _lines(text, f, px, w - 2 * stroke - max(4, px // 5))
+        paragraphs = text.splitlines() if keep_breaks else [text]
+        lines = [text] if single_line else (
+            line for paragraph in paragraphs
+            for line in _lines(paragraph, f, px, w - 2 * stroke - max(4, px // 5))
+        )
         for line in lines:
             parts = _line_parts(line, f, px)
             left = min(dx + b[0] for dx, _, b, _ in parts) - stroke

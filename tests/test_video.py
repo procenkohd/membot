@@ -12,8 +12,10 @@ import imageio_ffmpeg
 from aiogram import Bot
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import Message, Update
+from PIL import Image
 
 import bot
+import video_caption as caption
 import video_flow as flow
 import video_links as links
 import video_worker as worker
@@ -343,8 +345,18 @@ class Flows(unittest.IsolatedAsyncioTestCase):
         await self.send(click=self.actions("sendVideo")[0])
         await self.send("подпись")
         actions = self.actions()
-        self.assertEqual(len(actions), 4)
-        await self.send(click=actions[-1])
+        self.assertEqual(len(actions), 6)
+        self.assertTrue(actions[0].endswith(":bg.dark"))
+        self.assertTrue(actions[1].endswith(":bg.light"))
+        await self.send(click=actions[1])
+        self.assertEqual(self.worker.call_count, 2)
+        light = self.actions("editMessageReplyMarkup")
+        self.assertTrue(all(action.endswith(".light") for action in light[2:]))
+        self.assertTrue(
+            self.last("editMessageReplyMarkup").reply_markup.inline_keyboard[0][1].text.startswith("✓")
+        )
+        await self.send(click=light[-1])
+        self.assertEqual(self.worker.call_args.args[1].background, "light")
         self.assertEqual(self.worker.call_args.args[1].text, "подпись")
         self.assertEqual(self.worker.call_args.args[2:], ("720", "vertical"))
         self.record.assert_any_call(310, "download:meme")
@@ -356,8 +368,10 @@ class Flows(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.last("sendVideoNote").length, 480)
         self.record.assert_any_call(310, "download:tg")
         await self.send(click=edit)
-        await self.send("а вот и текст")
-        await self.send(click=self.actions()[2])
+        await self.send("а вот и текст 😂")
+        await self.send(click=self.actions()[4])
+        self.assertEqual(self.worker.call_args.args[1].background, "dark")
+        self.assertEqual(self.worker.call_args.args[1].text, "а вот и текст 😂")
         self.assertEqual(self.worker.call_args.args[2:], ("0", "bands"))
         await self.send(document={**UPLOAD, "mime_type": "video/mp4"})
         self.assertTrue(self.actions()[0].endswith(":note"))
@@ -399,6 +413,54 @@ class Flows(unittest.IsolatedAsyncioTestCase):
         self.worker.assert_not_called()
 
 
+class VideoCaption(unittest.TestCase):
+    def test_contrast_and_emoji(self):
+        for theme, bg, ink in [
+            ("dark", (0, 0, 0, 175), (255, 255, 255, 255)),
+            ("light", (255, 255, 255, 202), (0, 0, 0, 255)),
+        ]:
+            with self.subTest(theme=theme):
+                card = caption._caption("Тест 👨‍💻🔥", 560, 280, theme)
+                pixels = set(card.getdata())
+                self.assertIn(bg, pixels)
+                self.assertIn(ink, pixels)
+                self.assertTrue(any(r - b > 90 and a > 200 for r, _, b, a in pixels))
+
+    def test_breaks_and_scaling(self):
+        short = caption._caption("ДА", 560, 280, "dark")
+        two = caption._caption("ДА\nДА", 560, 280, "dark")
+        self.assertGreater(two.height, short.height)
+        for text in ["Ш" * 160, "😂" * 160, "я\n" * 79, "ну да, конечно. " * 10]:
+            with self.subTest(text=text[:5]):
+                card = caption._caption(text, 560, 280, "light")
+                self.assertLessEqual(card.width, 560)
+                self.assertLessEqual(card.height, 280)
+                self.assertIsNotNone(card.getbbox())
+
+    def test_safe_area(self):
+        for w, h in [(1920, 1080), (1080, 1920), (720, 720), (1920, 480)]:
+            for layout in caption.LAYOUTS:
+                with (
+                    self.subTest(w=w, h=h, layout=layout),
+                    patch.object(Image.Image, "save", autospec=True) as save,
+                ):
+                    filters = caption.title_layer(w, h, layout, ("на минутку 😎 " * 15)[:160])
+                    image = save.call_args.args[0]
+                    left, top, right, bottom = image.getbbox()
+                    self.assertGreaterEqual(top, round(image.height * 0.16))
+                    self.assertGreaterEqual(left, round(image.width * 0.06))
+                    self.assertLessEqual(
+                        right, round(image.width * (0.84 if image.height > image.width else 0.94))
+                    )
+                    self.assertLessEqual(
+                        bottom, round(image.height * (0.73 if image.height > image.width else 0.81))
+                    )
+                    if layout in ("bands", "vertical"):
+                        y = int(filters.split("overlay=(W-w)/2:")[1].split("[base]")[0])
+                        self.assertGreater(y, bottom)
+                        self.assertLess(y - bottom, image.height * 0.04)
+
+
 class Encoding(unittest.IsolatedAsyncioTestCase):
     async def test_real_worker_with_local_file(self):
         exe = imageio_ffmpeg.get_ffmpeg_exe()
@@ -424,7 +486,7 @@ class Encoding(unittest.IsolatedAsyncioTestCase):
                 ],
                 check=True,
             )
-            item = flow.Session(1, None, "file_id", text="Вот это да")
+            item = flow.Session(1, None, "file_id", text="Вот это да 🔥", background="light")
             with patch.dict(os.environ, PATH=str(path)):
                 for kind, layout in (("note", None), ("0", "vertical"), ("0", "bands")):
                     await flow.worker(path, item, kind, layout)
@@ -437,4 +499,7 @@ class Encoding(unittest.IsolatedAsyncioTestCase):
                     )
                     expected = {None: "480x480", "vertical": "720x1280", "bands": "1280x1008"}
                     self.assertIn(expected[layout], check.stderr)
+                    if layout:
+                        with Image.open(path / "caption.png") as layer:
+                            self.assertIn((255, 255, 255, 202), set(layer.getdata()))
                     (path / "result.mp4").unlink()

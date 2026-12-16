@@ -191,11 +191,11 @@ def convert(paths, kind, copy_video=False, title=None, section=None):
         raise MediaError("large")
 
 
-def run(url, kind, layout=None, text=None):
+def run(url, kind, layout=None, text=None, background="dark"):
     if url is None:
         if not layout and kind != "note":
             raise MediaError("link")
-        title = {"layout": layout, "text": text} if layout else None
+        title = {"layout": layout, "text": text, "background": background} if layout else None
         convert([Path("input.bin")], kind, title=title)
         return {"ok": True}
     from yt_dlp import YoutubeDL
@@ -302,7 +302,13 @@ def run(url, kind, layout=None, text=None):
                 paths.append(path)
             f = streams[0]
             title = (
-                {"width": f.get("width"), "height": f.get("height"), "layout": layout, "text": text}
+                {
+                    "width": f.get("width"),
+                    "height": f.get("height"),
+                    "layout": layout,
+                    "text": text,
+                    "background": background,
+                }
                 if layout
                 else None
             )
