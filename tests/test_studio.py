@@ -535,9 +535,10 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
     async def test_keyboard_and_return_to_help(self):
         await self.send("/start")
         keyboard = self.latest("sendMessage").reply_markup.keyboard
-        self.assertEqual(len(keyboard), 6)
+        self.assertEqual(len(keyboard), 7)
+        self.assertEqual([b.text for b in keyboard[0]], [bot.video_flow.BUTTON])
         self.assertEqual({b.text for row in keyboard for b in row}, {
-            *studio.DIRECT, bot.BTN_CHAT, bot.BTN_PACKS, bot.BTN_HELP, bot.BTN_SUBMIT,
+            bot.video_flow.BUTTON, *studio.DIRECT, bot.BTN_CHAT, bot.BTN_PACKS, bot.BTN_HELP, bot.BTN_SUBMIT,
             bot.BTN_CUSTOM_MEME, bot.BTN_RANDOM, studio.FAVORITES})
         await self.send("🏛 Цитата")
         await self.send(bot.BTN_HELP)

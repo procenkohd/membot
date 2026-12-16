@@ -18,11 +18,11 @@ cancel_kb = ReplyKeyboardMarkup(
 )
 
 
-SHARE_MODES = frozenset({"custom", "random", "news", "quote", "card", "document", "degrade", "chat", "pack"})
+SHARE_MODES = frozenset({"custom", "random", "news", "quote", "card", "document", "degrade", "chat", "pack", "download"})
 _BOT_USERNAME: str | None = None
 
 
-async def bot_caption(bot: Bot, mode: str) -> str:
+async def bot_link(bot: Bot, mode: str) -> str:
     """HTML link in the message caption, with no user or image id in the URL."""
     global _BOT_USERNAME
     if mode not in SHARE_MODES:
@@ -33,4 +33,9 @@ async def bot_caption(bot: Bot, mode: str) -> str:
         except Exception:
             pass
     username = _BOT_USERNAME or "randomem_bot"
-    return f'<a href="https://t.me/{username}?start=make_{mode}">Сделано в Никеланджело</a>'
+    return f"https://t.me/{username}?start=make_{mode}"
+
+
+async def bot_caption(bot: Bot, mode: str) -> str:
+    label = "📥 Скачать свой видос в Никеланджело" if mode == "download" else "Сделано в Никеланджело"
+    return f'<a href="{await bot_link(bot, mode)}">{label}</a>'

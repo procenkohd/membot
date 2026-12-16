@@ -48,6 +48,7 @@ from memegen import (
 )
 import stats
 import studio
+import video_flow
 import usage_stats
 import submission_queue
 import chatflow
@@ -123,6 +124,9 @@ class SubscriptionGateMiddleware(BaseMiddleware):
 
         user = event.from_user
         bot: Bot = data["bot"]
+        if not SUBSCRIPTION_CHANNEL_ID and data["handler"].flags.get("video_subscriber"):
+            await event.answer("скачивание пока не настроено. нужно подключить канал.")
+            return
         if user and not await is_subscribed(bot, user.id):
             text = (
                 "чтобы пользоваться ботом, нужно быть подписанным на канал.\n"
@@ -133,6 +137,15 @@ class SubscriptionGateMiddleware(BaseMiddleware):
                 await event.message.answer(text, reply_markup=subscribe_kb())
             else:
                 mode = shared_mode(event.text) if not event.forward_origin else None
+                if not event.forward_origin and event.chat.type == "private":
+                    url = video_flow.find_link(event.text) if data.get("raw_state") is None else None
+                    if url:
+                        mode = "video_" + video_flow.keep(user.id, url).key
+                        text = "ссылку вижу. подпишись на канал и нажми «Проверить» — продолжу скачивание."
+                    elif event.text == video_flow.BUTTON:
+                        mode = "download"
+                    if (event.text or "").startswith("/start") or mode == "download":
+                        text = video_flow.HINT + "\n\n" + text
                 await event.answer(text, reply_markup=subscribe_kb(mode))
             return  # дальше хендлер не пускаем
 
@@ -164,7 +177,7 @@ BTN_SMARTER = "🧠 Сделай интеллектуальнее"
 BTN_EDIT_TEXT = "✏️ Изменить текст"
 
 main_kb = ReplyKeyboardMarkup(
-    keyboard=[[KeyboardButton(text=a), KeyboardButton(text=b)] for a, b in (
+    keyboard=[[KeyboardButton(text=video_flow.BUTTON)]] + [[KeyboardButton(text=a), KeyboardButton(text=b)] for a, b in (
         (BTN_CUSTOM_MEME, BTN_RANDOM),
         ("🏛 Цитата", "🌹 Открытка"),
         ("📰 Новость", "📜 Документ"),
@@ -408,6 +421,7 @@ class AdminStates(StatesGroup):
 
 
 START_TEXT = (
+    f"{video_flow.HINT}\n\n"
     "кидай фотку — подпись придумаю сам.\n"
     "уже придумал? напиши её под фото. одна строка — снизу, две — сверху и снизу.\n\n"
     "перешли сообщение — сразу сделаю цитату без имени. автора можно дописать потом.\n"
@@ -461,6 +475,8 @@ async def start_mode(message, state, uid, mode):
         await random_menu(message, state)
     elif mode == "custom":
         await custom_meme_start(message, state)
+    elif mode == "download":
+        await message.answer(video_flow.HELP, reply_markup=main_kb)
     elif mode == "pack":
         await stickers.show_packs(message, uid)
 
@@ -546,6 +562,8 @@ async def render_image(renderer, *args, **kwargs):
         return await asyncio.to_thread(renderer, *args, **kwargs)
 
 
+video_flow.register(dp, main_kb, reset_state)
+dp.shutdown.register(video_flow.shutdown)
 studio.register(dp, main_kb, reset_state, render_image, find_render)
 
 
@@ -1221,7 +1239,16 @@ async def check_sub(callback: CallbackQuery, bot: Bot, state: FSMContext) -> Non
         except Exception:
             logger.exception("Failed to track stats")
         await callback.answer("подписка подтверждена!")
-        await start_mode(callback.message, state, callback.from_user.id, callback.data.partition(":")[2])
+        mode = callback.data.partition(":")[2]
+        if mode.startswith("video_") and callback.message.chat.id == callback.from_user.id:
+            item = video_flow.lookup(callback.from_user.id, mode[6:]) if SUBSCRIPTION_CHANNEL_ID else None
+            if not item:
+                await callback.message.answer("ссылка устарела, пришли её ещё раз", reply_markup=main_kb)
+                return
+            await callback.message.answer("подписка есть, продолжаю", reply_markup=main_kb)
+            await video_flow.enqueue(callback.message, item)
+            return
+        await start_mode(callback.message, state, callback.from_user.id, mode)
     else:
         await callback.answer("пока не вижу подписку, попробуй ещё раз через пару секунд", show_alert=True)
 

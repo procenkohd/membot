@@ -2,3 +2,6 @@ aiogram==3.13.1
 Pillow==10.4.0
 opencv-python-headless==4.10.0.84
 pymorphy3==2.0.3
+yt-dlp[default]==2026.12.12
+deno==2.9.9
+imageio-ffmpeg==0.6.0
