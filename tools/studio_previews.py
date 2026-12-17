@@ -6,12 +6,16 @@ from PIL import Image, ImageDraw, ImageOps
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import studio_render as art
+import greetings
 
 
 def sample(kind, i):
     if kind == "quote":
         return art.quote("я щас выйду только лягу на пять минут", "Артём, современник", i)
     if kind == "card":
+        for name, title, wish in (*greetings.PICTURE_CARDS, *greetings.SMILE_CARDS):
+            if name == art.BACKGROUNDS[i]:
+                return art.card(title, wish, None, i)
         return art.card("С пятницей!", "Кто дожил, тот и молодец", None, i)
     if kind == "news":
         return art.news("Местный житель третий час решает, с какой стороны двери ему надо", art.tile("cards2", 2), i,

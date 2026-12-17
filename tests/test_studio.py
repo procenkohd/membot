@@ -259,10 +259,10 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         await self.send("кот уже тут")
         original = self.entry()
         await self.send(click=self.result("grid:"))
-        self.assertIn("1/4", self.latest("editMessageMedia").media.caption)
+        self.assertIn(f"1/{len(art.pages('quote'))}", self.latest("editMessageMedia").media.caption)
         await self.send(click=self.result("grid:"))
         grid = self.latest("editMessageMedia")
-        self.assertIn("2/4", grid.media.caption)
+        self.assertIn(f"2/{len(art.pages('quote'))}", grid.media.caption)
         pick = next(b.callback_data for row in grid.reply_markup.inline_keyboard
                     for b in row if b.text == "9")
         await self.send(click=pick)
@@ -462,6 +462,43 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         await self.pick("skip")
         self.assertNotIn("background", self.entry()["spec"])
 
+    async def test_photo_quote_layouts_and_back_to_template(self):
+        await self.send("🏛 Цитата")
+        await self.send("всё проходит\n— Вася")
+        await self.send(click=self.result("style:"))
+        await self.send(click=self.result("sbg:"))
+        await self.send(photo=self.photo)
+        self.assertEqual(self.entry()["spec"]["quote_layout"], 1)
+        for action, expected in [("prev", 0), ("prev", len(art.PHOTO_QUOTES)-1), ("style", 0), ("style", 1)]:
+            await self.send(click=self.result(action + ":"))
+            spec = self.entry()["spec"]
+            self.assertEqual((spec["background"], spec["quote_layout"], spec["style"]), ("src", expected, 1))
+        await self.send(click=self.result("spin:"))
+        spec = self.entry()["spec"]
+        self.assertNotEqual(spec["quote_layout"], 1)
+        await self.send(click=self.result("sbg:"))
+        await self.send(photo=[dict(self.photo[0], file_id="newphoto")])
+        self.assertEqual(self.entry()["spec"]["quote_layout"], spec["quote_layout"])
+        self.assertEqual(self.entry()["spec"]["background"], "newphoto")
+        await self.send(click=self.result("templates:"))
+        self.assertEqual(self.entry()["spec"], dict(text="всё проходит", author="Вася", kind="quote", style=1))
+
+    async def test_instant_postcards(self):
+        for mode, cards in [("smiles", greetings.SMILE_CARDS), ("kitsch", greetings.PICTURE_CARDS)]:
+            await self.send("🌹 Открытка")
+            await self.pick(mode)
+            first = self.entry()["spec"]
+            self.assertIn((art.BACKGROUNDS[first["style"]], first["text"], first["wish"]), cards)
+            await self.send(click=self.result("another:"))
+            second = self.entry()["spec"]
+            self.assertNotEqual(first["text"], second["text"])
+            self.assertNotEqual(first["style"], second["style"])
+            await self.send(click=self.result("stext:"))
+            await self.send("здравствуйте\nвот")
+            self.assertNotIn("collection", self.entry()["spec"])
+            self.assertNotIn("picture_history", self.entry()["spec"])
+            self.assertEqual(self.entry()["spec"]["wish"], "вот")
+
     async def test_quote_background_and_overlay(self):
         await self.send("🏛 Цитата")
         await self.send("зачем")
@@ -594,6 +631,53 @@ class FormatTests(unittest.TestCase):
                 self.assertNotIn(line, seen)
                 seen.append(line)
             self.assertGreaterEqual(len({line.split(". ")[-1] for line in seen}), 4)
+
+    def test_picture_cards_rotate_and_match_background(self):
+        for mode, cards in [("smiles", greetings.SMILE_CARDS), ("kitsch", greetings.PICTURE_CARDS)]:
+            spec = {}
+            seen = set()
+            for _ in range(len(cards)):
+                studio.next_picture(spec, mode)
+                item = art.BACKGROUNDS[spec["style"]], spec["text"], spec["wish"]
+                self.assertIn(item, cards)
+                self.assertNotIn(item, seen)
+                seen.add(item)
+                self.assertEqual(art.card(spec["text"], spec["wish"], None, spec["style"]).size,
+                                 (1080, 720 if mode == "smiles" else 1080))
+            last = spec["text"]
+            studio.next_picture(spec, mode)
+            self.assertNotEqual(last, spec["text"])
+
+    def test_lead_selection_and_lengths(self):
+        for title, needle in [("На кухне пропали пельмени", "пельмен"),
+                              ("Сотрудникам повысили зарплату", "зарплат"),
+                              ("В доме отключили воду", "вод"), ("В город прилетели марсиане", "марсиан")]:
+            choices = news_leads._variants(title)
+            self.assertGreaterEqual(len(choices), 3)
+            self.assertTrue(all(needle in s.lower() for s in choices), choices)
+            seen = []
+            for _ in range(len(choices)*2):
+                line = news_leads.pick(title, seen)
+                self.assertNotIn(line, seen[-(len(choices)-1):])
+                seen.append(line)
+        for title in ("Z"*180, "🌞", "Сегодня в Туле у супермаркета",
+                      "Утром котёнок уселся на подоконник", "почему?"*20):
+            self.assertTrue(all(0 < len(s) <= 140 for s in news_leads._variants(title)))
+
+    def test_topic_reports_are_complete(self):
+        for groups, stories in news_leads.REPORTS:
+            with self.subTest(topic=groups):
+                fields = dict.fromkeys(("acc", "dat", "gen", "ins"), "пельменей")
+                lines = list(news_leads._expand(stories, fields))
+                self.assertEqual(len(set(lines)), sum(len(item)-1 for item in stories))
+                self.assertTrue(all(0 < len(s) <= 140 for s in lines))
+
+    def test_large_quote_text_and_photo_styles(self):
+        for layout in range(len(art.PHOTO_QUOTES)):
+            im = art.photo_quote(Image.new("RGB", (580, 930), "green"), "Ш"*350, "Ы"*60, layout)
+            self.assertEqual(im.width, 1080)
+        for i in range(19, len(art.QUOTES)):
+            self.assertIsInstance(art.quote("Щ"*350, "Ы"*60, i), Image.Image)
 
     def test_grid_assets_and_numbering(self):
         for kind, styles in art.STYLES.items():

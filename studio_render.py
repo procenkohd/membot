@@ -6,7 +6,7 @@ import random
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 
 from card_cutout import place_subject
-from greetings import CARDS
+from greetings import CARDS, PICTURE_CARDS, SMILE_CARDS
 from chatgen import EMOJI_PNG_MIN, measure, render_emoji, split_runs
 from memegen import (FONTS_DIR, FONT_CHOICES_BY_ID, _load_font, _prepare_photo,
                      make_classic_meme, make_demotivator)
@@ -15,7 +15,9 @@ ASSETS = Path(__file__).parent / "assets"
 QUOTES = ("Философ", "Волк", "Мраморная доска", "Книга", "Мотивация", "Учебник", "Форум",
           "Пацанские цитаты", "Волчий бизнес", "Свиток", "Третьяковка", "Статус ВК 2011",
           "Психология", "Надгробие", "Великие слова", "Бизнес-коуч", "Поле чудес",
-          "Собрание сочинений", "Ответы Mail.ru")
+          "Собрание сочинений", "Ответы Mail.ru", "Дом образцового содержания",
+          "Музей быта", "Кассовый чек", "Караоке", "Тетрадь", "Объявление",
+          "Статус ICQ", "Агитплакат", "Телетекст", "Вкладыш")
 NEWS = ("Местное ТВ", "Жёлтая пресса", "Газета", "Пост в Telegram",
         "Криминальная хроника", "Сельская новь", "Федеральный эфир", "Скандал!",
         "Подслушано", "Экстренный выпуск", "Глянец")
@@ -23,6 +25,8 @@ BACKGROUNDS = ("Кофе и розы", "Лебеди", "Купола", "Котя
                "Дельфины", "Роскошная жизнь", "Советская зима", "Деревня", "Мишки",
                "Букет колбасы", "Лихие 90-е", "Горячие бутеры", "Гаражный кот",
                "Фламинго", "Мандарины", "Пионы", "Ёжик", "Самовар", "Космический батон")
+SMILE_START = len(BACKGROUNDS) + len(PICTURE_CARDS)
+BACKGROUNDS += tuple(name for name, *_ in PICTURE_CARDS) + tuple(dict.fromkeys(name for name, *_ in SMILE_CARDS))
 PAPERS = ("Классика", "Советская грамота", "Гжель", "Золото на синем",
           "Университет", "Личный архив")
 DOCS = (
@@ -192,8 +196,168 @@ def quote_form(author, selected=None):
     return "f" if words and words[0] in _FEMININE_NAMES else "m"
 
 
+PHOTO_QUOTES = ("По центру", "Внизу", "Слева", "Справа", "Полароид", "Субтитры")
+
+
+def photo_quote(photo, text, author, layout):
+    # Use a shallow dark gradient only under the words, leaving faces elsewhere intact.
+    if layout == 4:
+        im = Image.new("RGB", (1080, 1260), "#faf6e9")
+        im.paste(ImageOps.fit(photo, (982, 802), Image.Resampling.LANCZOS), (49, 48))
+        label(im, (60, 878, 1020, 1098 if author else 1190), text, 71, INK, "script")
+        label(im, (84, 1114, 998, 1216), author, 44, "#605b51", "pt_serif")
+        return im
+    im = ImageOps.fit(photo, (1080, 1080), Image.Resampling.LANCZOS)
+    if layout == 0:
+        im = ImageEnhance.Brightness(im).enhance(.58)
+        label(im, (74, 110, 1006, 794 if author else 970), f"«{text}»", 96,
+              "white", "pt_serif", outline="#121117")
+        label(im, (74, 825, 1006, 984), author, 57, "#fff2c3", "script", outline="#121117")
+        return im
+    side = layout in (2, 3)
+    mask = Image.linear_gradient("L").point(lambda z: min(226, max(0, (z - 75) * 1.65)))
+    if side:
+        mask = mask.transpose(Image.Transpose.ROTATE_270 if layout == 2 else Image.Transpose.ROTATE_90)
+    im.paste((8, 8, 16), (0, 0, 1080, 1080), mask.resize(im.size))
+    x, y, right = {1: (56, 512, 1024), 2: (60, 98, 592), 3: (488, 98, 1020),
+                   5: (64, 599, 1016)}[layout]
+    align = "left" if side else "center"
+    label(im, (x, y, right, 875 if author else 996), text, 78 if side else 84,
+          "#ffe337" if layout == 5 else "white", "rubik" if layout == 5 else "pt_serif",
+          align, outline="#111220")
+    if author:
+        label(im, (x, 902, right, 1012), author, 46, "white", "body", align, outline="#111220")
+    return im
+
+
+def print_quote(text, author, style):
+    """Standalone print and screen pastiches. Keep user text within measured boxes."""
+    name = author or "Автор неизвестен"
+    if style == 19:  # Blue enamel street plate
+        im = Image.new("RGB", (1080, 820), "#073d80")
+        d = ImageDraw.Draw(im)
+        for k, w in [(18, 8), (33, 2)]:
+            d.rounded_rectangle((k, k, 1079-k, 819-k), 22, outline="white", width=w)
+        for x in (56, 1024):
+            for y in (58, 762):
+                d.ellipse((x-9,y-9,x+9,y+9), "#c2c7d0", INK, 2)
+        label(im, (87, 67, 993, 178), "ДОМ ОБРАЗЦОВОГО СОДЕРЖАНИЯ", 61, "white", "oswald")
+        d.line((78, 201, 1002, 201), "white", 4)
+        label(im, (78, 233, 1002, 586), text.upper(), 93, "white", "oswald")
+        d.line((78, 625, 1002, 625), "white", 4)
+        label(im, (86, 646, 994, 755), name, 56, "white", "pt_serif")
+    elif style == 20:  # Gallery caption
+        im = Image.new("RGB", (1080, 910), "#e8e2d4")
+        d = ImageDraw.Draw(im)
+        d.rectangle((75, 96, 1030, 868), "#b0aa9f")
+        d.rectangle((60, 75, 1015, 847), "#fffef8")
+        label(im, (118,124,955,176), "МУЗЕЙ БЫТА     /     ЗАЛ 04", 32, "#777166", "body", "left")
+        label(im, (118,207,955,320), name, 62, INK, "serif", "left")
+        label(im, (118,345,955,644), f"«{text}»", 73, INK, "pt_serif", "left")
+        d.line((118,685,956,685), "#847764", 2)
+        label(im, (118,714,950,792), "Личная переписка. Пальцем по стеклу.", 35, INK, "body", "left")
+    elif style == 21:  # Thermal receipt
+        im = Image.new("RGB", (940, 1110), "#363333")
+        d = ImageDraw.Draw(im)
+        d.rectangle((76,44,864,1066), "#fffdef")
+        for x in range(76,865,26):
+            for y, k in [(44,1), (1066,-1)]:
+                d.polygon([(x,y),(x+13,y+k*12),(x+26,y)], "#363333")
+        for y in (216,695,837):
+            for x in range(114,819,28):
+                d.line((x,y,x+14,y), INK, 3)
+        label(im, (110,91,830,188), "КАССОВЫЙ ЧЕК   № 0001", 49, INK, "roboto_condensed")
+        label(im, (111,247,829,656), text, 64, INK, "body", "left")
+        label(im, (111,719,827,815), "КАССИР   " + name, 37, INK, "body", "left")
+        label(im, (116,855,824,930), "ИТОГ                              0,00 ₽", 45)
+        for x in range(190,750,9):
+            d.rectangle((x,951,x+1+(x*31%7),1017),INK)
+    elif style == 22:  # Karaoke
+        im = _background(3).resize((1080, 810))
+        im = ImageEnhance.Brightness(im).enhance(.46)
+        d = ImageDraw.Draw(im)
+        label(im,(48,30,1032,114),"КАРАОКЕ   •   " + name,43,"white","oswald",outline="#3d165d")
+        for j in range(4):
+            d.ellipse((67+j*45,354,94+j*45,381), "#ffde00" if j < 3 else "white")
+        label(im,(48,415,1032,702),text,83,"#fff23e","rubik",outline="#151052")
+        d.rounded_rectangle((55,746,1025,756),5,"#bab5e2")
+        d.rounded_rectangle((55,746,631,756),5,"#fff23e")
+    elif style == 23:  # Old school exercise book
+        im = Image.new("RGB",(1080,1080),"#fffef1")
+        d = ImageDraw.Draw(im)
+        for i in range(0,1080,44):
+            d.line((i,0,i,1080),"#b9daef",2)
+            d.line((0,i,1080,i),"#b9daef",2)
+        d.line((932,0,932,1080),"#f87c81",4)
+        label(im,(57,72,898,187),"Классная работа",67,"#214384","script")
+        label(im,(68,234,895,711),text,79,"#214384","script")
+        label(im,(108,749,899,880),name,52,"#214384","script")
+        label(im,(945,180,1052,341),"2",111,"#bd2031","script")
+        label(im,(256,896,1024,1027),"Родители, распишитесь!",47,"#bd2031","script")
+    elif style == 24:  # Classified ad
+        im = Image.new("RGB",(1080,1060),"#f8e561")
+        d = ImageDraw.Draw(im)
+        d.rectangle((24,23,1056,788),outline=INK,width=7)
+        label(im,(50,42,1030,226),"ВНИМАНИЕ!",154,"#bb191d","oswald")
+        label(im,(63,248,1017,588),text,82,INK,"rubik")
+        label(im,(64,627,1016,751),name,55,INK,"pt_serif")
+        for x in range(0,1080,135):
+            d.line((x,801,x,1060),INK,2)
+            stub = Image.new("RGB",(254,120),"#f8e561")
+            label(stub,(6,6,248,114),"забрать себе",32,INK,"roboto_condensed")
+            im.paste(stub.transpose(Image.Transpose.ROTATE_90),(x+7,804))
+    elif style == 25:  # Internet forum signature
+        im = Image.new("RGB",(1080,830),"#16191d")
+        d = ImageDraw.Draw(im)
+        d.rectangle((0,0,1080,105),"#444c5e")
+        label(im,(42,12,1040,91),"ICQ    /    Статус пользователя",43,"white","body","left")
+        for j,xy in enumerate([(0,-36),(25,-25),(36,0),(25,25),(0,36),(-25,25),(-36,0),(-25,-25)]):
+            x,y=106+xy[0],232+xy[1]
+            d.ellipse((x-19,y-19,x+19,y+19), "#e94036" if j==6 else "#73db38",INK,2)
+        d.ellipse((85,211,127,253),"#ffd230",INK,2)
+        label(im,(198,145,1020,242),name,55,"#a3edff","rubik","left")
+        label(im,(201,259,1020,310),"Нет на месте • 2007",30,"#a1a7b2","body","left")
+        d.rounded_rectangle((52,370,1028,760),18,"#282d34")
+        label(im,(88,398,992,732),text,72,"#99ee55","body","left")
+    elif style == 26:  # Soviet-style poster
+        im = Image.new("RGB",(960,1100),"#a6211b")
+        d = ImageDraw.Draw(im)
+        for x in range(-1300,2350,170):
+            d.polygon([(480,675),(x,0),(x+92,0)],"#dc4731")
+        d.polygon([(0,522),(960,397),(960,897),(0,999)],"#1d2121")
+        label(im,(53,83,907,349),"ТОВАРИЩИ!",150,"#fff2bf","oswald",outline="#8c1517")
+        label(im,(55,527,905,861),text.upper(),97,"#fff2bf","oswald")
+        label(im,(51,975,909,1072),name.upper(),53,"#ffdfaa","roboto_condensed")
+    elif style == 27:  # Teletext
+        im = Image.new("RGB",(1080,835),"#090b0f")
+        d=ImageDraw.Draw(im)
+        label(im,(43,21,1037,99),"P. 101      ТЕЛЕТЕКСТ      21:45",44,"#74e6e5","roboto_condensed")
+        d.rectangle((40,116,1040,243),"#231cdb")
+        label(im,(62,130,1018,227),name.upper(),60,"#ffef33","oswald")
+        label(im,(57,275,1023,682),text,76,"white","roboto_condensed","left")
+        for i,(tag,col) in enumerate(zip(("НОВОСТИ","СПОРТ","ПОГОДА","ВЫХОД"),("#f63332","#4ad041","#f7ed00","#03dfff"))):
+            label(im,(i*255+33,719,i*255+280,795),tag,38,col,"oswald")
+        for y in range(0,835,4):
+            d.line((0,y,1080,y),fill=0,width=1)
+    else:  # Wrapper insert
+        im = Image.new("RGB",(1080,1050),"#fff6ce")
+        d=ImageDraw.Draw(im)
+        d.rectangle((24,24,1056,1026),outline="#d83045",width=9)
+        label(im,(55,49,1025,182),"Мудрость — это…",93,"#c42242","script")
+        for x,c in [(402,"#ffaa32"),(664,"#fbcd2e")]:
+            d.ellipse((x-144,204,x+144,492),c,INK,5)
+            for s in (-1,1):
+                d.ellipse((x+s*50-10,307,x+s*50+10,341),INK)
+            d.arc((x-83,300,x+83,431),10,170,INK,6)
+        label(im,(70,534,1010,828),text,77,INK,"pt_serif")
+        label(im,(60,859,1020,983),name,50,"#ba193d","script")
+    return im
+
+
 def quote(text, author, style, form=None):
     female = quote_form(author, form) == "f"
+    if style >= 19:
+        return print_quote(text, author, style)
     if style >= 7:
         return extra_quote(text, author, style, female)
     if style < 2:
@@ -263,10 +427,19 @@ def card(title, wish, photo, style, background=None):
     if background:
         im = ImageOps.fit(background, (1080,1080), Image.Resampling.LANCZOS)
         style = 2
+    elif style >= SMILE_START:
+        im = tile("smiles", style - SMILE_START, size=(1080, 720))
+        if photo:
+            place_subject(im, photo, (12, 144, 401, 585))
+        ink = ("#132bab", "#8c064b", "#282081", "#891944")[style % 4]
+        for (x, y, x2, y2), line in [((23, 8, 1057, 136), title), ((21, 564, 1059, 706), wish)]:
+            label(im, (x+4, y+5, x2+4, y2+5), line.upper(), 91, "#532976", "rubik", outline="#442879")
+            label(im, (x, y, x2, y2), line.upper(), 91, ink, "rubik", outline="white")
+        return im
     elif style < 2:
         im = _background(2 + style)
     else:
-        im = tile("cards1" if style < 11 else "cards2", (style - 2) % 9)
+        im = tile(f"cards{1 + (style - 2) // 9}", (style - 2) % 9)
     night = style in (1, 5, 6, 11, 13, 15, 19)
     if photo:
         box = (510, 270, 1040, 776) if style == 4 else (90, 237, 990, 776)
@@ -465,10 +638,7 @@ def render(spec, raw=None, backdrop=None):
         return degrade(photo, spec["level"])
     if kind == "quote":
         if background:
-            im = ImageOps.fit(background, (1080,1080), Image.Resampling.LANCZOS)
-            im = ImageEnhance.Brightness(im).enhance(.58)
-            label(im,(74,110,1006,794),f'«{spec["text"]}»',96,"white","pt_serif",outline="#121117")
-            label(im,(74,825,1006,984),spec["author"],57,"#fff2c3","script",outline="#121117")
+            im = photo_quote(background, spec["text"], spec["author"], spec.get("quote_layout", 0))
         else:
             im = quote(spec["text"], spec["author"], spec["style"], spec.get("form"))
     elif kind == "card":
@@ -484,11 +654,11 @@ def render(spec, raw=None, backdrop=None):
     return degrade(im, spec["level"]) if spec.get("level") else _jpeg(im)
 
 
-def tile(atlas, index):
+def tile(atlas, index, size=(1080, 1080)):
     with Image.open(ASSETS / f"{atlas}.jpg") as sheet:
-        side = sheet.width // 3
-        x, y = index % 3 * side, index // 3 * side
-        return sheet.crop((x+4, y+4, x+side-4, y+side-4)).resize((1080, 1080), Image.Resampling.LANCZOS)
+        w, h = sheet.width // 3, sheet.height // 3
+        x, y = index % 3 * w, index // 3 * h
+        return sheet.crop((x+4, y+4, x+w-4, y+h-4)).resize(size, Image.Resampling.LANCZOS)
 
 
 def extra_quote(text, author, style, female=False):

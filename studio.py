@@ -53,7 +53,7 @@ PROMPTS = {
     "document": "какую бумажку выдаём?",
     "quote_text": ("перешли сообщение или напиши цитату. имя из пересылки не добавляю.\n\n"
                    "можно сразу подписать вручную. например\nя уже выехал\n— Серёга\n\n"
-                   "или нажми «👤 Указать автора» под готовой цитатой."),
+                   "под цитатой можно указать автора и загрузить фото кнопкой «🖼 Свой фон»."),
     "author": "кто автор? напиши имя или оставь цитату без подписи.",
     "photo_optional": "пришли фото для рамки или нажми «Без фото».",
     "news_photo": "пришли фото. заголовок можно написать прямо под ним или следующим сообщением.",
@@ -107,6 +107,11 @@ def initial(kind, uid, selected=None):
     return spec
 
 
+def next_picture(spec, collection):
+    name = greetings.next_picture(spec, collection)
+    spec["style"] = art.BACKGROUNDS.index(name)
+
+
 def next_holiday(spec, uid):
     index = render_store.draw_holiday(uid, len(greetings.HOLIDAYS), spec.get("holiday"),
                                       featured=greetings.FEATURED)
@@ -142,22 +147,31 @@ def result_kb(token, spec, submitted=False, starred=False):
     rows = []
     kind = spec["kind"]
     if kind in STYLES:
-        if "holiday" in spec:
+        if "collection" in spec:
+            rows.append([button("🎲 Ещё открытка", f"another:{token}")])
+        elif "holiday" in spec:
             rows.append([button("🎲 Ещё праздник", f"daily:{token}")])
         elif "preset" in spec:
             rows.append([button("💬 Другая подпись", f"rewish:{token}")])
         elif kind == "news":
             rows.append([button("🎲 Другой лид", f"relead:{token}"), button("✍️ Свой лид", f"slead:{token}")])
-        rows.append([button("⬅️", f"prev:{token}"), button("🎲 Случайный стиль", f"spin:{token}"),
-                     button("➡️", f"style:{token}")])
-        styles = [button("📚 Все стили", f"grid:{token}")]
-        if not spec.get("background"):
-            styles.append(button("⭐ В избранном" if starred else "☆ В избранное", f"star:{token}"))
-        rows.append(styles)
+        custom_quote = kind == "quote" and spec.get("background")
+        if custom_quote:
+            rows.append([button("⬅️", f"prev:{token}"), button("🎲 Оформление", f"spin:{token}"),
+                         button("➡️", f"style:{token}")])
+            rows.append([button("↩️ Вернуть шаблоны", f"templates:{token}")])
+        else:
+            rows.append([button("⬅️", f"prev:{token}"), button("🎲 Случайный стиль", f"spin:{token}"),
+                         button("➡️", f"style:{token}")])
+            styles = [button("📚 Все стили", f"grid:{token}")]
+            if not spec.get("background"):
+                styles.append(button("⭐ В избранном" if starred else "☆ В избранное", f"star:{token}"))
+            rows.append(styles)
         text_action = "body" if kind == "document" else "stext"
         bg_action = "sphoto" if kind == "news" else "sbg"
+        bg_title = "🖼 Свой фон" if kind == "quote" and not custom_quote else "🖼 Заменить фон"
         rows.append([button("✏️ Изменить текст", f"{text_action}:{token}"),
-                     button("🖼 Заменить фон", f"{bg_action}:{token}")])
+                     button(bg_title, f"{bg_action}:{token}")])
         if kind == "quote":
             author_label = "👤 Изменить автора" if spec.get("author") else "👤 Указать автора"
             rows.insert(0, [button(author_label, f"author:{token}")])
@@ -205,6 +219,8 @@ async def caption(spec, bot):
         label = f"{styles[i]} · {i+1}/{len(styles)}"
     if spec.get("background"):
         label = "Свой фон"
+        if kind == "quote":
+            label += " · " + art.PHOTO_QUOTES[spec.get("quote_layout", 0)]
     if kind in STYLES and spec.get("level"):
         label += " · " + art.LEVELS[spec["level"]]
     return label + "\n" + await ui.bot_caption(bot, kind)
@@ -249,6 +265,8 @@ def step_prompt(step, spec):
         if step == "photo_optional":
             prompt += " можно и «Без фото»."
         return prompt
+    if step == "background" and spec["kind"] == "quote":
+        return "пришли фото для цитаты. стрелками под картинкой меняй оформление, фото останется."
     return PROMPTS[step]
 
 
@@ -267,6 +285,7 @@ async def ask(message, state, step, spec, *, edit=None, page=0, replace=False):
     if step == "document":
         rows.insert(0, [button("✍️ Свой документ", f"studio:{key}:own")])
     if step == "card":
+        rows.insert(0, [button("💐 От души", f"studio:{key}:smiles"), button("🫠 Дичь", f"studio:{key}:kitsch")])
         rows.insert(0, [button("🎲 Открытка дня", f"studio:{key}:daily"), button("✍️ Свой повод", f"studio:{key}:own")])
     nav = []
     if page:
@@ -322,7 +341,7 @@ async def show_result(message, bot, user_id, spec, render_image, edit=None):
         render_store.save(token, message.chat.id, user_id, entry)
         if not edit:
             await sent.edit_reply_markup(reply_markup=kb)
-        if kind in STYLES and not spec.get("background"):
+        if kind in STYLES and not spec.get("background") and not spec.get("collection"):
             render_store.preferences(user_id, kind, last=current(spec))
         usage_stats.record(user_id, kind)
         return True
@@ -429,7 +448,10 @@ def register(dp, main_kb, reset_state, render_image, find_render):
             await ask(message, state, next_step, initial(value, uid))
         elif step == "card":
             favorite = spec.pop("favorite", False)
-            if value == "daily":
+            if value in ("smiles", "kitsch"):
+                next_picture(spec, value)
+                await finish(message, state, bot, uid, spec)
+            elif value == "daily":
                 next_holiday(spec, uid)
                 if not favorite:
                     spec["style"] = random.randrange(len(art.BACKGROUNDS))
@@ -461,6 +483,7 @@ def register(dp, main_kb, reset_state, render_image, find_render):
                 spec["lead"] = ""
             elif step == "background":
                 spec.pop("background", None)
+                spec.pop("quote_layout", None)
             elif step == "change_photo":
                 spec.pop("photo", None)
             await finish(message, state, bot, uid, spec, edit)
@@ -481,6 +504,9 @@ def register(dp, main_kb, reset_state, render_image, find_render):
                 await ask(message, state, step, spec, edit=edit)
                 return
             key = "background" if step == "background" else "photo"
+            if key == "background" and spec["kind"] == "quote" and not spec.get("background"):
+                # Start below the central subject. Saved photos without a layout retain the original centre style.
+                spec["quote_layout"] = 1
             spec[key] = message.photo[-1].file_id if message.photo else message.document.file_id
             if spec["kind"] == "degrade":
                 spec["as_document"] = bool(message.document)
@@ -541,6 +567,8 @@ def register(dp, main_kb, reset_state, render_image, find_render):
                     await ask(message, state, "name", spec)
                     return
             elif step == "occasion":
+                spec.pop("collection", None)
+                spec.pop("picture_history", None)
                 spec.pop("holiday", None)
                 spec.pop("preset", None)
                 spec.pop("wish_history", None)
@@ -557,7 +585,7 @@ def register(dp, main_kb, reset_state, render_image, find_render):
             return
         await finish(message, state, bot, message.from_user.id, spec, edit)
 
-    @dp.callback_query(F.data.regexp(r"^(style|prev|spin|star|grid|pick|restore|author|qform|stext|sphoto|sbg|body|overlay|daily|rewish|slead|relead|worse|original):"))
+    @dp.callback_query(F.data.regexp(r"^(style|prev|spin|templates|star|grid|pick|restore|author|qform|stext|sphoto|sbg|body|overlay|daily|another|rewish|slead|relead|worse|original):"))
     async def change(callback, state, bot):
         action, token, *other = callback.data.split(":")
         message, uid = callback.message, callback.from_user.id
@@ -592,6 +620,21 @@ def register(dp, main_kb, reset_state, render_image, find_render):
         i = current(spec)
         size = len(STYLES.get(kind, ()))
         target = {"token": token, "mid": message.message_id, "before": entry["rendered_file_id"]}
+        if kind == "quote" and spec.get("background"):
+            if action in ("style", "prev", "spin", "templates"):
+                if action == "templates":
+                    spec.pop("background")
+                    spec.pop("quote_layout", None)
+                else:
+                    count = len(art.PHOTO_QUOTES)
+                    step = random.randrange(1, count) if action == "spin" else (1 if action == "style" else -1)
+                    spec["quote_layout"] = (spec.get("quote_layout", 0) + step) % count
+                await callback.answer()
+                await show_result(message, bot, uid, spec, render_image, target)
+                return
+            if action in ("pick", "grid", "star"):
+                await callback.answer("сначала верни шаблоны под цитатой")
+                return
         if action == "qform":
             if not form_options(spec) or other not in (["f"], ["m"]):
                 await callback.answer("выбери форму под текущей цитатой")
@@ -613,15 +656,17 @@ def register(dp, main_kb, reset_state, render_image, find_render):
             await callback.answer("в избранном" if i in stars else "убрал из избранного")
             await message.edit_reply_markup(reply_markup=saved_kb(token, entry, uid))
             return
-        if action in ("daily", "rewish", "relead"):
-            if action == "daily" and kind == "card" and "holiday" in spec:
+        if action in ("daily", "another", "rewish", "relead"):
+            if action == "another" and kind == "card" and "collection" in spec:
+                next_picture(spec, spec["collection"])
+            elif action == "daily" and kind == "card" and "holiday" in spec:
                 next_holiday(spec, uid)
             elif action == "rewish" and kind == "card" and "preset" in spec:
                 greetings.next_wish(spec)
             elif action == "relead" and kind == "news":
                 history = spec.get("history", [])
                 spec["lead"] = await asyncio.to_thread(news_leads.pick, spec["text"], history)
-                spec["history"] = [*history[-19:], spec["lead"]]
+                spec["history"] = [*history[-31:], spec["lead"]]
             else:
                 await callback.answer("открой кнопки под свежей картинкой")
                 return
