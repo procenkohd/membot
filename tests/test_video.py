@@ -573,6 +573,33 @@ class Flows(unittest.IsolatedAsyncioTestCase):
             await self.send(click=note)
         self.assertEqual(self.worker.call_args.args[1].url, links.canonical(LINK))
 
+    async def test_provider_choice_and_reuse(self):
+        self.enterContext(patch.dict(os.environ, {"ADMIN_ID": "310", "INTERAPI_KEY": "test"}))
+        meta = dict(self.meta, tracks={"720": ("136", "140")})
+        inspect = self.enterContext(patch.object(flow.interapi, "inspect", AsyncMock(return_value=meta)))
+        await self.send(LINK)
+        provider, standard = self.actions()
+        self.assertTrue(provider.endswith(":provider"))
+        self.assertTrue(standard.endswith(":standard"))
+        inspect.assert_not_called()
+        self.worker.assert_not_called()
+        await self.send(click=provider)
+        inspect.assert_awaited_once_with(310, links.canonical(LINK))
+        high = self.actions("editMessageText")[0]
+        self.worker.assert_not_called()
+        await self.send(click=high)
+        self.assertTrue(self.worker.call_args.args[1].use_provider)
+        self.assertEqual(self.worker.call_args.args[1].tracks, meta["tracks"])
+        await self.send(click=high)
+        self.worker.assert_awaited_once()
+        self.assertEqual(self.last("sendVideo").video, "downloaded")
+        await self.send(LINK)
+        self.assertEqual(self.actions()[0], high)
+        await self.send("https://youtu.be/5obxGaqhXts")
+        await self.send(click=self.actions()[1])
+        self.assertFalse(self.worker.call_args.args[1].use_provider)
+        inspect.assert_awaited_once()
+
     async def test_reuse_youtube_choices_only_for_same_session(self):
         self.meta["download_sources"] = {"720": [{"url": "test"}]}
         await self.send(LINK)

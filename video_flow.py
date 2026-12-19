@@ -20,6 +20,7 @@ from aiogram.filters import StateFilter
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 
+import interapi
 import speech
 import speech_ui
 import ui
@@ -43,6 +44,9 @@ HELP = (
     "присылай открытые ролики, которые можно скачивать."
 )
 ERRORS = {
+    "provider": "сервис не смог подготовить видео. попробуй другое качество или другой открытый ролик.",
+    "provider_auth": "сервис загрузки YouTube сейчас недоступен.",
+    "provider_limit": "лимит сервиса загрузки YouTube закончился.",
     "no_audio": "не нашёл звуковую дорожку. пришли запись с голосом.",
     "long_audio": "расшифровываю до 5 минут за раз. пришли отрывок покороче.",
     "upload": "бот может забрать из Telegram файл до 20 МБ. пришли файл поменьше или ссылку на ролик.",
@@ -91,6 +95,9 @@ class Session:
     quality: str = ""
     background: str = "dark"
 
+    provider_offered: bool = False
+    use_provider: bool = False
+    tracks: dict = field(default_factory=dict, repr=False)
     captions_offered: bool = False
     pending_consent: bool = False
     source: str = "link"
@@ -210,6 +217,9 @@ async def worker(folder, item, kind, layout=None):
         "text": item.text if layout else None,
         "background": item.background,
     }
+    if item.use_provider and item.url and kind != "inspect":
+        await interapi.download(item, kind, folder)
+        command["provider_input"] = True
     if item.sub_style:
         command["subtitles"] = {"srt": item.srt, "style": item.sub_style}
     if item.site == "yt" and kind in item.download_sources:
@@ -256,6 +266,35 @@ async def worker(folder, item, kind, layout=None):
     return result
 
 
+async def check_provider():
+    """Optional one-time host check. Do not send anything to a chat or store media."""
+    code = os.getenv("INTERAPI_TEST_VIDEO", "").strip()
+    if not code:
+        return
+    stage = "config"
+    try:
+        uid = int(os.getenv("ADMIN_ID") or 0)
+        url = "https://www.youtube.com/watch?v=" + code
+        if not uid or not interapi.enabled(uid) or not youtube_text.video_id(url):
+            log.warning("InterAPI check: missing or invalid configuration")
+            return
+        if not interapi.claim_test(code):
+            return
+        stage = "formats"
+        info = await interapi.inspect(uid, url)
+        item = Session(uid, url, use_provider=True, tracks=info["tracks"])
+        quality = min((q for q in info["sizes"] if q.isdigit()), key=lambda q: abs(int(q) - 360))
+        stage = "media"
+        with tempfile.TemporaryDirectory(prefix="nik-check-") as tmp:
+            folder = Path(tmp)
+            await worker(folder, item, quality)
+            size = (folder / "result.mp4").stat().st_size
+            log.warning("InterAPI check: MP4 OK %sp video+audio %d bytes", quality, size)
+    except Exception as exc:  # noqa: BLE001 - never log API requests or URLs
+        log.warning("InterAPI check failed at %s: %s", stage,
+                    str(exc) if isinstance(exc, MediaError) else type(exc).__name__)
+
+
 async def fetch_telegram(bot, file_id, path):
     file_info = await bot.get_file(file_id)
     if not file_info.file_path or (file_info.file_size or 0) > UPLOAD_LIMIT:
@@ -286,6 +325,13 @@ async def prepare(message, item, kind, folder, layout):
 
 
 async def deliver(message, item, kind, folder, layout):
+    if item.use_provider and kind in item.delivered and not layout and not item.sub_style:
+        await message.bot.send_video(
+            message.chat.id, item.delivered[kind], supports_streaming=True,
+            caption=await ui.bot_caption(message.bot, "download"), parse_mode="HTML",
+            reply_markup=keyboard(item, kind), request_timeout=120,
+        )
+        return
     await prepare(message, item, kind, folder, layout)
     path = folder / ("result.m4a" if kind == "audio" else "result.mp4")
     if not path.is_file() or not path.stat().st_size:
@@ -396,8 +442,8 @@ def recent_youtube_choices(uid, url):
         return None
     page = canonical(url)
     for old in reversed(sessions.values()):
-        if (old.url == page and old.download_sources and not old.text and old.sizes
-                and lookup(uid, old.key) and any(k.isdigit() for k in old.download_sources)):
+        if (old.url == page and not old.text and old.sizes and lookup(uid, old.key)
+                and (old.use_provider or any(k.isdigit() for k in old.download_sources))):
             return old
     return None
 
@@ -413,7 +459,11 @@ async def process(message, item, status, kind, layout=None):
             with tempfile.TemporaryDirectory(prefix="nik-video-") as tmp:
                 folder = Path(tmp)
                 if kind == "inspect":
-                    info = await worker(folder, item, kind)
+                    if item.use_provider:
+                        info = await interapi.inspect(item.uid, item.url)
+                        item.tracks = info["tracks"]
+                    else:
+                        info = await worker(folder, item, kind)
                     if info.get("resolved_url") and platform(info["resolved_url"]) == item.site:
                         item.url = canonical(info["resolved_url"])
                     item.captions_offered = False
@@ -423,7 +473,7 @@ async def process(message, item, status, kind, layout=None):
                     if item.site == "yt" and speech.enabled():
                         item.speech_source = info.get("speech_source")
                     choices = [q for q in item.sizes if q.isdigit()]
-                    if len(choices) != 1:
+                    if len(choices) != 1 or item.use_provider:
                         duration = (
                             f" · {item.duration // 60}:{item.duration % 60:02}" if item.duration else ""
                         )
@@ -434,7 +484,7 @@ async def process(message, item, status, kind, layout=None):
                         )
                         await status.edit_text(
                             f"🎬 {SITES[item.site]}{duration}\n{item.title}\n\n{prompt}",
-                            reply_markup=keyboard(item),
+                            reply_markup=keyboard(item), parse_mode=None,
                         )
                         return
                     kind = choices[0]
@@ -489,6 +539,18 @@ async def enqueue(message, item, kind="inspect", layout=None):
         return
     if len(jobs) >= MAX_REQUESTS:
         await message.answer("очередь заполнена, попробуй чуть позже")
+        return
+    if (kind == "inspect" and not item.provider_offered and youtube_text.video_id(item.url)
+            and interapi.enabled(item.uid)):
+        item.provider_offered = True
+        await message.answer(
+            "🎬 YouTube\n\nдля открытого видео, которое тебе можно скачивать, "
+            "могу запросить варианты качества через InterAPI. передам только ссылку на ролик.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [button(item, "provider", "📥 Выбрать качество через InterAPI")],
+                [button(item, "standard", "Обычная загрузка")],
+            ]),
+        )
         return
     label = "🔍 проверяю ссылку…" if kind == "inspect" else "🎬 готовлю файл…"
     if kind in {"speech", "short", "notes", "captions"}:
@@ -636,6 +698,20 @@ def register(dp, main_kb, reset_state, extra_menu=()):
         if not item or callback.message.chat.id != uid:
             await callback.answer("кнопка устарела. пришли видео или ссылку заново", show_alert=True)
             return
+        if action in {"standard", "provider"}:
+            if not item.provider_offered or item.sizes or not youtube_text.video_id(item.url):
+                await callback.answer("пришли ссылку ещё раз", show_alert=True)
+                return
+            if await state.get_state() or uid in jobs or len(jobs) >= MAX_REQUESTS:
+                await callback.answer("сначала заверши текущее действие или попробуй позже")
+                return
+            if action == "provider" and not interapi.enabled(uid):
+                await callback.answer("выбери обычную загрузку", show_alert=True)
+                return
+            item.use_provider = action == "provider"
+            await enqueue(callback.message, item)
+            await callback.answer()
+            return
         if action == "retry":
             if not item.url or item.retry_at is None:
                 await callback.answer("проверка уже запущена. смотри последнее сообщение.")
@@ -744,6 +820,8 @@ def register(dp, main_kb, reset_state, extra_menu=()):
             return
         # A separate ticket keeps the text of older layout buttons intact.
         edit = keep(item.uid, item.url, item.file_id)
+        edit.use_provider = item.use_provider
+        edit.tracks = item.tracks.copy()
         edit.delivered = item.delivered.copy()
         edit.download_sources = item.download_sources.copy()
         edit.text, edit.quality = text, data["video_quality"]

@@ -1551,13 +1551,15 @@ async def main() -> None:
     dp.include_router(chatflow.router)
     dp.include_router(stickers.router)
     bot = Bot(token=BOT_TOKEN)
-    check = asyncio.create_task(speech.check_installation()) if SPEECH_READY else None
+    checks = [asyncio.create_task(video_flow.check_provider())]
+    if SPEECH_READY:
+        checks.append(asyncio.create_task(speech.check_installation()))
     try:
         await dp.start_polling(bot)
     finally:
-        if check:
+        for check in checks:
             check.cancel()
-            await asyncio.gather(check, return_exceptions=True)
+        await asyncio.gather(*checks, return_exceptions=True)
 
 
 if __name__ == "__main__":

@@ -219,7 +219,7 @@ def speech_track(path, section=None):
     return {"seconds": min(300, max(1, math.ceil(max(times) / 1_000_000 - 0.06)))}
 
 
-def convert(paths, kind, copy_video=False, title=None, section=None):
+def convert(paths, kind, copy_video=False, title=None, section=None, require_audio=False):
     import imageio_ffmpeg
 
     exe = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
@@ -323,7 +323,7 @@ def convert(paths, kind, copy_video=False, title=None, section=None):
             ]
         else:
             cmd += ["-map", "0:v:0"]
-        cmd += ["-map", f"{len(paths) - 1}:a:0?"]
+        cmd += ["-map", f"{len(paths) - 1}:a:0" + ("" if require_audio else "?")]
         if kind == "note":
             cmd += ["-t", "60", "-vf", r"crop=min(iw\,ih):min(iw\,ih),scale=480:480,setsar=1,fps=30"]
         if copy_video and not title and not section and kind != "note":
@@ -364,9 +364,21 @@ def convert(paths, kind, copy_video=False, title=None, section=None):
         raise MediaError("large")
 
 
-def run(url, kind, layout=None, text=None, background="dark", subtitles=None, speech_source=None, selected=None):
+def run(url, kind, layout=None, text=None, background="dark", subtitles=None, speech_source=None, selected=None,
+        provider_input=False):
     if subtitles and (layout or not kind.isdigit() or len(subtitles["srt"]) > 150000):
         raise MediaError("convert")
+    if provider_input:
+        if not url or platform(url) != "yt" or not (kind.isdigit() or kind in {"audio", "note", "speech"}):
+            raise MediaError("link")
+        paths = [Path("input.bin")]
+        if Path("audio.bin").is_file():
+            paths.append(Path("audio.bin"))
+        if kind == "speech":
+            return speech_track(paths[-1])
+        title = {"layout": layout, "text": text, "background": background} if layout else None
+        convert(paths, kind, copy_video=kind.isdigit(), title=subtitles or title, require_audio=True)
+        return {"ok": True}
     if url is None:
         if kind == "speech":
             return speech_track(Path("input.bin"))

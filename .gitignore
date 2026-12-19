@@ -24,3 +24,5 @@ caption_sessions.sqlite3-wal
 usage.sqlite3*
 
 speech.sqlite3*
+
+interapi.sqlite3*
