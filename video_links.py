@@ -144,7 +144,11 @@ def _redirect(url):
             },
         )
         with conn.getresponse() as response:
-            if response.status in (401, 403, 429):
+            if response.status == 429:
+                raise MediaError("rate_limit")
+            if response.status == 403:
+                raise MediaError("forbidden")
+            if response.status == 401:
                 raise MediaError("access")
             if response.status in (301, 302, 303, 307, 308):
                 return response.getheader("Location")

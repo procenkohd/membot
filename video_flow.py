@@ -51,7 +51,15 @@ ERRORS = {
     "large": "файл слишком большой для Telegram. выбери качество пониже или пришли ролик покороче.",
     "live": "эфир пока не скачать. пришли ссылку на готовую запись.",
     "playlist": "нужна ссылка на один ролик, без альбома или плейлиста.",
-    "access": "площадка просит войти или закрыла доступ. попробуй другой открытый ролик.",
+    "yt_verify": (
+        "YouTube просит подтвердить, что я не робот. а я робот.\n\n"
+        "сейчас скачать ролик по ссылке не могу. попробуй позже. "
+        "если видео уже есть на телефоне, можешь прислать его сюда файлом до 20 МБ."
+    ),
+    "rate_limit": "площадка временно ограничила число запросов. попробуй позже.",
+    "private": "это закрытое видео. пришли ссылку на открытый ролик.",
+    "access": "не удалось получить видео без входа в аккаунт. бот работает без авторизации на площадке.",
+    "forbidden": "площадка отказала боту в доступе к видео. если у тебя есть сам файл, пришли его сюда (до 20 МБ).",
     "missing": "не удалось получить видео. проверь, что ссылка открывается без входа, или попробуй позже.",
     "changed": "этот вариант больше недоступен. пришли ссылку заново, обновлю список.",
     "convert": "не удалось собрать файл. попробуй другое качество или другой ролик.",
@@ -61,6 +69,7 @@ ERRORS = {
 UPLOAD_LIMIT = 20 * 1024 * 1024
 TTL = 20 * 60
 MAX_REQUESTS = 8
+RECHECK_DELAY = 60
 
 
 class Editing(StatesGroup):
@@ -87,6 +96,9 @@ class Session:
     transcript: str = field(default="", repr=False)
     srt: str = field(default="", repr=False)
     summaries: dict = field(default_factory=dict, repr=False)
+    retry_at: float | None = None
+    # Telegram handles only, scoped to this user's short-lived link session.
+    delivered: dict[str, str] = field(default_factory=dict, repr=False)
 
     @property
     def site(self):
@@ -236,15 +248,32 @@ async def worker(folder, item, kind, layout=None):
     return result
 
 
+async def fetch_telegram(bot, file_id, path):
+    file_info = await bot.get_file(file_id)
+    if not file_info.file_path or (file_info.file_size or 0) > UPLOAD_LIMIT:
+        raise MediaError("upload")
+    await bot.download_file(file_info.file_path, destination=path, timeout=90)
+    if path.stat().st_size > UPLOAD_LIMIT:
+        raise MediaError("upload")
+
+
 async def prepare(message, item, kind, folder, layout):
+    path = folder / "input.bin"
     if item.file_id:
-        path = folder / "input.bin"
-        file_info = await message.bot.get_file(item.file_id)
-        if not file_info.file_path or (file_info.file_size or 0) > UPLOAD_LIMIT:
-            raise MediaError("upload")
-        await message.bot.download_file(file_info.file_path, destination=path, timeout=90)
-        if path.stat().st_size > UPLOAD_LIMIT:
-            raise MediaError("upload")
+        await fetch_telegram(message.bot, item.file_id, path)
+    elif item.delivered and (layout or item.sub_style or kind in {"speech", "note", "audio"}):
+        # A meme must use the exact quality the user edited. For sound, circles and
+        # subtitled copies the most recently sent video also works.
+        file_id = item.delivered.get(kind)
+        if not layout:
+            file_id = file_id or next(reversed(item.delivered.values()))
+        if file_id:
+            try:
+                await fetch_telegram(message.bot, file_id, path)
+            except (MediaError, TelegramAPIError, OSError, asyncio.TimeoutError):  # noqa: UP041 - Python 3.10
+                path.unlink(missing_ok=True)
+            else:
+                item = replace(item, url=None, file_id=file_id)
     return await worker(folder, item, kind, layout)
 
 
@@ -270,7 +299,7 @@ async def deliver(message, item, kind, folder, layout):
             message.chat.id, file, title=item.title, caption=caption, parse_mode="HTML", request_timeout=120
         )
     else:
-        await message.bot.send_video(
+        sent = await message.bot.send_video(
             message.chat.id,
             file,
             supports_streaming=True,
@@ -279,6 +308,11 @@ async def deliver(message, item, kind, folder, layout):
             reply_markup=None if item.sub_style else keyboard(item, kind),
             request_timeout=120,
         )
+        if item.url and not layout and not item.sub_style and path.stat().st_size <= UPLOAD_LIMIT:
+            video = getattr(sent, "video", None)
+            if video and (video.file_size or 0) <= UPLOAD_LIMIT:
+                item.delivered.pop(kind, None)
+                item.delivered[kind] = video.file_id
     if item.sub_style:
         usage_stats.record(item.uid, "speech:burn")
         return
@@ -360,8 +394,23 @@ async def process(message, item, status, kind, layout=None):
     except Exception as exc:  # noqa: BLE001 - never include private links or credentials in logs
         key = str(exc) if isinstance(exc, MediaError) else "failed"
         log.warning("Video job failed %s %s %s", item.site, type(exc).__name__, key)
-        retry = keyboard(item) if item.sizes and item.url and key != "changed" else None
-        await status.edit_text(ERRORS.get(key, ERRORS["failed"]), reply_markup=retry)
+        retry = keyboard(item) if item.sizes and item.url and key not in {"changed", "private", "access"} else None
+        text = ERRORS.get(key, ERRORS["failed"])
+        if item.url and kind == "inspect" and key in {"yt_verify", "rate_limit", "timeout"}:
+            item.retry_at = time.monotonic() + RECHECK_DELAY
+            rows = []
+            # A repeated link may fail even when we already delivered this video.
+            # Keep the original session's owner, expiry and transcription consent.
+            for old in reversed(sessions.values()):
+                if old.url == item.url and old.delivered and not old.text and lookup(item.uid, old.key):
+                    rows = keyboard(old, next(reversed(old.delivered))).inline_keyboard
+                    text = "по этой ссылке я уже присылал тебе видео. можешь поработать с ним прямо здесь."
+                    break
+            text += "\n\nповторить проверку ссылки можно через минуту."
+            retry = InlineKeyboardMarkup(inline_keyboard=[
+                *rows, [button(item, "retry", "🔄 Проверить ссылку ещё раз")]
+            ])
+        await status.edit_text(text, reply_markup=retry)
     else:
         try:
             await status.delete()
@@ -517,6 +566,24 @@ def register(dp, main_kb, reset_state, extra_menu=()):
         if not item or callback.message.chat.id != uid:
             await callback.answer("кнопка устарела. пришли видео или ссылку заново", show_alert=True)
             return
+        if action == "retry":
+            if not item.url or item.retry_at is None:
+                await callback.answer("проверка уже запущена. смотри последнее сообщение.")
+                return
+            if await state.get_state():
+                await callback.answer("сначала заверши текущее действие или нажми «Отмена»", show_alert=True)
+                return
+            wait = item.retry_at - time.monotonic()
+            if wait > 0:
+                await callback.answer(f"попробуй через {int(wait) + 1} сек.")
+                return
+            if uid in jobs or len(jobs) >= MAX_REQUESTS:
+                await callback.answer("бот занят, попробуй чуть позже")
+                return
+            item.retry_at = None
+            await enqueue(callback.message, item)
+            await callback.answer()
+            return
         if action in speech_ui.ACTIONS:
             if await state.get_state():
                 await callback.answer("сначала заверши текущее действие или нажми «Отмена»", show_alert=True)
@@ -600,6 +667,7 @@ def register(dp, main_kb, reset_state, extra_menu=()):
             return
         # A separate ticket keeps the text of older layout buttons intact.
         edit = keep(item.uid, item.url, item.file_id)
+        edit.delivered = item.delivered.copy()
         edit.text, edit.quality = text, data["video_quality"]
         edit.sizes, edit.title = item.sizes, item.title
         edit.duration, edit.source = item.duration, item.source

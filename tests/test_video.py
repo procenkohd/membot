@@ -130,6 +130,31 @@ class Formats(unittest.TestCase):
         ):
             links.resolve(url)
 
+    def test_youtube_refusals(self):
+        from yt_dlp.utils import DownloadError
+
+        for reason, code in (
+            ("Sign in to confirm you’re not a bot. Use --cookies", "yt_verify"),
+            ("Private video. Sign in if you have access", "private"),
+            ("Sign in to confirm your age", "access"),
+            ("HTTP Error 429: Too Many Requests. Use cookies", "rate_limit"),
+            ("HTTP Error 403: Forbidden", "forbidden"),
+            ("Video unavailable", "missing"),
+        ):
+            with (
+                self.subTest(reason=reason),
+                patch("yt_dlp.YoutubeDL.YoutubeDL.extract_info", side_effect=DownloadError(reason)),
+                self.assertRaisesRegex(worker.MediaError, f"^{code}$"),
+            ):
+                worker.run(LINK, "inspect")
+
+    def test_share_http_status(self):
+        for status, code in ((401, "access"), (403, "forbidden"), (429, "rate_limit")):
+            with self.subTest(status=status), patch.object(links, "HTTPSConnection") as conn:
+                conn.return_value.getresponse.return_value.__enter__.return_value.status = status
+                with self.assertRaisesRegex(worker.MediaError, f"^{code}$"):
+                    links.resolve("https://www.instagram.com/share/test")
+
     def test_tiktok_expired_and_resolved(self):
         from yt_dlp.utils import DownloadError
 
@@ -238,6 +263,7 @@ class Flows(unittest.IsolatedAsyncioTestCase):
             "title": "видео",
         }
         self.folders = []
+        self.sent_video = {**UPLOAD, "file_id": "downloaded"}
 
         async def offline(api, method, **kwargs):
             self.calls.append(method)
@@ -245,6 +271,8 @@ class Flows(unittest.IsolatedAsyncioTestCase):
                 return type("File", (), {"file_size": 1024, "file_path": "tg"})()
             if method.__api_method__ == "sendMessage":
                 return Message.model_validate({**self.base, "text": method.text}, context={"bot": api})
+            if method.__api_method__ == "sendVideo":
+                return Message.model_validate({**self.base, "video": self.sent_video}, context={"bot": api})
             return True
 
         async def download(api, path, destination, **kwargs):
@@ -362,6 +390,7 @@ class Flows(unittest.IsolatedAsyncioTestCase):
         await self.send(click=light[-1])
         self.assertEqual(self.worker.call_args.args[1].background, "light")
         self.assertEqual(self.worker.call_args.args[1].text, "подпись")
+        self.assertIsNone(self.worker.call_args.args[1].url)
         self.assertEqual(self.worker.call_args.args[2:], ("720", "vertical"))
         self.record.assert_any_call(310, "download:meme")
 
@@ -395,6 +424,66 @@ class Flows(unittest.IsolatedAsyncioTestCase):
             await self.send(LINK)
             render.assert_awaited_once()
         self.worker.assert_not_called()
+
+    async def test_use_sent_file_for_followups_but_preserve_other_qualities(self):
+        await self.send(LINK)
+        high, low, audio, note = self.actions("editMessageText")
+        await self.send(click=high)
+        ticket = flow.lookup(310, high.split(":")[1])
+        self.assertEqual(ticket.delivered, {"720": "downloaded"})
+        for action in (audio, note):
+            await self.send(click=action)
+            source = self.worker.call_args.args[1]
+            self.assertIsNone(source.url)
+            self.assertEqual(source.file_id, "downloaded")
+        self.sent_video.update(file_id="other", file_size=flow.UPLOAD_LIMIT + 1)
+        await self.send(click=low)
+        self.assertEqual(self.worker.call_args.args[1].url, links.canonical(LINK))
+        self.assertEqual(ticket.delivered, {"720": "downloaded"})
+        with patch.object(Bot, "download_file", AsyncMock(side_effect=OSError)):
+            await self.send(click=note)
+        self.assertEqual(self.worker.call_args.args[1].url, links.canonical(LINK))
+
+    async def test_repeat_link_offers_only_own_recent_video(self):
+        await self.send(LINK)
+        high = self.actions("editMessageText")[0]
+        await self.send(click=high)
+        self.worker.side_effect = worker.MediaError("yt_verify")
+        await self.send(LINK)
+        actions = self.actions("editMessageText")
+        self.assertIn(high.rsplit(":", 1)[0] + ":edit720", actions)
+        self.assertTrue(actions[-1].endswith(":retry"))
+        ticket = flow.lookup(310, high.split(":")[1])
+        ticket.uid = 311
+        await self.send(LINK)
+        self.assertEqual(len(self.actions("editMessageText")), 1)
+        ticket.uid = 310
+        ticket.created -= flow.TTL + 1
+        await self.send(LINK)
+        self.assertEqual(len(self.actions("editMessageText")), 1)
+
+    async def test_youtube_challenge_retry(self):
+        self.worker.side_effect = [worker.MediaError("yt_verify"), self.meta]
+        await self.send(LINK)
+        self.assertIn("YouTube", self.last("editMessageText").text)
+        retry, = self.actions("editMessageText")
+        self.assertTrue(retry.endswith(":retry"))
+        ticket = flow.lookup(310, retry.split(":")[1])
+        self.assertIsNone(flow.lookup(311, ticket.key))
+        await self.send(click=retry)
+        self.assertIn("сек.", self.last("answerCallbackQuery").text)
+        self.worker.assert_awaited_once()
+        ticket.retry_at = 0
+        self.sub.return_value = False
+        await self.send(click=retry)
+        self.assertIn("check_sub", self.actions())
+        self.worker.assert_awaited_once()
+        self.sub.return_value = True
+        await self.send(click=retry)
+        self.assertEqual(self.worker.call_args.args[1].url, links.canonical(LINK))
+        self.assertTrue(self.actions("editMessageText")[0].endswith(":720"))
+        await self.send(click=retry)
+        self.assertEqual(self.worker.await_count, 2)
 
     async def test_busy_and_error_cleanup(self):
         self.worker.side_effect = worker.MediaError("access")
@@ -495,8 +584,15 @@ class Flows(unittest.IsolatedAsyncioTestCase):
         await self.send(LINK)
         btn = self.actions("editMessageText")[-1]
         self.assertTrue(btn.endswith(":speech"))
+        await self.send(click=self.actions("editMessageText")[0])
         await self.send(click=btn)
+        self.assertIsNone(self.worker.call_args.args[1].url)
+        self.assertEqual(self.worker.call_args.args[1].file_id, "downloaded")
         self.record.assert_any_call(310, "speech:link")
+        await self.send(click=self.actions()[-1])
+        await self.send(click=self.actions()[0])
+        self.assertIsNone(self.worker.call_args.args[1].url)
+        self.assertEqual(self.worker.call_args.args[1].file_id, "downloaded")
         before = api.await_count
         await self.send(voice={**voice, "duration": 301})
         self.assertIn("5 минут", self.last().text)
@@ -576,6 +672,10 @@ class Encoding(unittest.IsolatedAsyncioTestCase):
                     "lavfi",
                     "-i",
                     "testsrc2=s=320x180:r=3",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440",
                     "-t",
                     "0.7",
                     "-c:v",
@@ -588,6 +688,10 @@ class Encoding(unittest.IsolatedAsyncioTestCase):
             )
             item = flow.Session(1, None, "file_id", text="Вот это да 🔥", background="light")
             with patch.dict(os.environ, PATH=str(path)):
+                await flow.worker(path, item, "audio")
+                self.assertGreater((path / "result.m4a").stat().st_size, 0)
+                await flow.worker(path, item, "speech")
+                self.assertGreater((path / "speech.mp3").stat().st_size, 0)
                 for kind, layout in (("note", None), ("0", "vertical"), ("0", "bands")):
                     await flow.worker(path, item, kind, layout)
                     check = await asyncio.to_thread(

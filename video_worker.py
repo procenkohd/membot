@@ -314,7 +314,7 @@ def run(url, kind, layout=None, text=None, background="dark", subtitles=None):
     if url is None:
         if kind == "speech":
             return speech_track(Path("input.bin"))
-        if not layout and not subtitles and kind != "note":
+        if not layout and not subtitles and kind not in {"note", "audio"}:
             raise MediaError("link")
         title = {"layout": layout, "text": text, "background": background} if layout else None
         convert([Path("input.bin")], kind, title=subtitles or title)
@@ -443,8 +443,17 @@ def run(url, kind, layout=None, text=None, background="dark", subtitles=None):
             return {"ok": True}
     except DownloadError as exc:
         cause = str(exc).lower()
-        if any(s in cause for s in ("login", "log in", "sign in", "private", "cookies", "not a bot")):
+        # YouTube's verification prompt also mentions sign-in and cookies.
+        if platform(url) == "yt" and ("not a bot" in cause or "не робот" in cause):
+            raise MediaError("yt_verify") from None
+        if any(s in cause for s in ("http error 429", "too many requests", "rate limit", "rate-limit")):
+            raise MediaError("rate_limit") from None
+        if any(s in cause for s in ("private video", "video is private", "private account")):
+            raise MediaError("private") from None
+        if any(s in cause for s in ("login", "log in", "sign in", "private", "cookies", "not a bot", "http error 401")):
             raise MediaError("access") from None
+        if "http error 403" in cause:
+            raise MediaError("forbidden") from None
         if url.startswith(
             ("https://vm.tiktok.com/", "https://vt.tiktok.com/", "https://www.tiktok.com/t/")
         ) and ("no suitable extractor" in cause or "unsupported url" in cause):
