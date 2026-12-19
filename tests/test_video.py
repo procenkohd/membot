@@ -416,6 +416,25 @@ class Flows(unittest.IsolatedAsyncioTestCase):
         self.assertIn("check_sub", self.actions())
         self.worker.assert_not_called()
 
+    async def test_speech_guide_entry_points(self):
+        self.enterContext(patch.object(bot, "SPEECH_READY", True))
+        await self.send("/speech")
+        self.assertEqual(self.last().text, flow.speech_ui.HELP)
+        self.assertIn("Короче, чё там?", self.last().text)
+        self.assertIn("Наложить субтитры", self.last().text)
+        self.assertIn("5 минут", self.last().text)
+        await self.send("/start make_speech")
+        self.assertEqual(self.last().text, flow.speech_ui.HELP)
+        self.sub.return_value = False
+        await self.send("/start make_speech")
+        self.assertIn("check_sub:speech", self.actions())
+        self.assertNotIn("YouTube", self.last().text)
+        self.sub.return_value = True
+        await self.send(click="check_sub:speech")
+        self.assertEqual(self.last().text, flow.speech_ui.HELP)
+        self.assertEqual(self.last().reply_markup, bot.tools_kb)
+        self.worker.assert_not_called()
+
     async def test_speech_flow(self):
         import speech
 
@@ -432,6 +451,8 @@ class Flows(unittest.IsolatedAsyncioTestCase):
         voice = {"file_id": "voice", "file_unique_id": "abc", "duration": 5}
         await self.send(voice=voice)
         self.assertIn("Cloudflare", self.last().text)
+        self.assertNotIn("можешь делиться", self.last().text)
+        self.assertIn("/privacy", self.last().text)
         _once, auto, skip = self.actions()
         api.assert_not_called()
         await self.send(click=skip)
@@ -485,6 +506,8 @@ class Flows(unittest.IsolatedAsyncioTestCase):
         await self.send(voice=voice)
         self.assertIn("check_sub", self.actions())
         await self.send("/privacy")
+        self.assertIn("20 минут", self.last().text)
+        self.assertNotIn("можешь делиться", self.last().text)
         await self.send(click=self.actions()[0])
         self.assertFalse(speech.consent(310))
         self.assertEqual(api.await_count,before)

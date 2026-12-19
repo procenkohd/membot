@@ -18,7 +18,7 @@ cancel_kb = ReplyKeyboardMarkup(
 )
 
 
-SHARE_MODES = frozenset({"custom", "random", "news", "quote", "card", "document", "degrade", "chat", "pack", "download"})
+SHARE_MODES = frozenset({"custom", "random", "news", "quote", "card", "document", "degrade", "chat", "pack", "download", "speech"})
 _BOT_USERNAME: str | None = None
 
 

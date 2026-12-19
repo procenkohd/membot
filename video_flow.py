@@ -449,7 +449,7 @@ def register(dp, main_kb, reset_state, extra_menu=()):
             else None
         )
         await message.answer(
-            speech_ui.DISCLOSURE
+            speech_ui.PRIVACY
             + ("\n\nавторасшифровка включена." if auto else "\n\nсейчас спрашиваю перед отправкой."),
             reply_markup=markup,
         )

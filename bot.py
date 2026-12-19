@@ -152,7 +152,10 @@ class SubscriptionGateMiddleware(BaseMiddleware):
                         text = "ссылку вижу. подпишись на канал и нажми «Проверить» — продолжу скачивание."
                     elif event.text == video_flow.BUTTON:
                         mode = "download"
-                    if (event.text or "").startswith("/start") or mode == "download":
+                    if SPEECH_READY and (mode == "speech" or event.text == "/speech"):
+                        mode = "speech"
+                        text = "🎙 здесь можно расшифровать голосовое, кружок или видео и получить пересказ.\n\n" + text
+                    elif (event.text or "").startswith("/start") or mode == "download":
                         text = video_flow.HINT + "\n\n" + text
                 await event.answer(text, reply_markup=subscribe_kb(mode))
             return  # дальше хендлер не пускаем
@@ -195,10 +198,7 @@ TOOL_HINTS = {
 SPEECH_READY = speech.enabled() and bool(SUBSCRIPTION_CHANNEL_ID)
 if SPEECH_READY:
     TOOL_HINTS[speech_ui.BUTTON] = speech_ui.HELP
-    TOOL_HINTS["💬 Субтитры"] = (
-        "пришли видео или ссылку и нажми «🎙 В текст». под расшифровкой жми «🎬 Наложить субтитры» "
-        "и выбери стиль. можно сохранить отдельно файл SRT."
-    )
+    TOOL_HINTS["💬 Субтитры"] = speech_ui.SUBTITLES + "\n\n" + speech_ui.LIMITS
 
 
 def reply_menu(*rows):
@@ -454,7 +454,8 @@ class AdminStates(StatesGroup):
 
 START_TEXT = (
     f"{video_flow.HINT}\n"
-    + ("🎙 пришли голосовое, кружок или аудио — переведу в текст. пересказ и конспект под ним.\n" if SPEECH_READY else "")
+    + ("🎙 перешли голосовое, кружок или аудио — пришлю текст. под ним можно выбрать пересказ или конспект. "
+       "инструкция по расшифровке и субтитрам — /speech.\n" if SPEECH_READY else "")
     + "\n"
     "кидай фотку — подпись придумаю сам.\n"
     "уже придумал? напиши её под фото. одна строка — снизу, две — сверху и снизу.\n\n"
@@ -467,8 +468,13 @@ START_TEXT = (
 def build_help_text() -> str:
     count = stats.monthly_active_count()
     users_line = f"\n\nботом пользуются ~{count} человек в этом месяце" if count >= 5 else ""
+    speech_help = (
+        "🛠 Инструменты → «🎙 В текст» — пошаговая инструкция. чтобы добавить субтитры, "
+        "отправь видео или ссылку → «🎙 В текст» → «🎬 Наложить субтитры» → выбери стиль.\n\n"
+        if SPEECH_READY else ""
+    )
     return (
-        f"{START_TEXT}\n\n"
+        f"{START_TEXT}\n\n{speech_help}"
         "🏛 Цитата — напиши или перешли текст. впиши автора в конце с новой строки «— Вася» или укажи его под готовой цитатой.\n"
         "🌹 Открытка — жми «🎲 Открытка дня» или выбери свой повод. листай праздники сколько хочешь.\n"
         "📰 Новость — пришли фото с заголовком. лид можно заменить или убрать.\n"
@@ -496,7 +502,7 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
 
 async def start_mode(message, state, uid, mode):
     await reset_state(state)
-    if mode not in ui.SHARE_MODES:
+    if mode not in ui.SHARE_MODES or (mode == "speech" and not SPEECH_READY):
         await message.answer(START_TEXT, reply_markup=main_kb)
         return
     usage_stats.record(uid, "shared_start")
@@ -511,6 +517,8 @@ async def start_mode(message, state, uid, mode):
         await custom_meme_start(message, state)
     elif mode == "download":
         await message.answer(video_flow.HELP, reply_markup=main_kb)
+    elif mode == "speech":
+        await message.answer(speech_ui.HELP, reply_markup=tools_kb)
     elif mode == "pack":
         await stickers.show_packs(message, uid)
 
@@ -558,6 +566,15 @@ async def cmd_stats(message: Message) -> None:
     except Exception:
         logger.exception("Failed to read usage statistics")
         await message.answer("не получилось прочитать статистику, попробуй позже")
+
+
+@dp.message(F.text, F.chat.type == "private", ~F.forward_origin, Command("speech"))
+async def cmd_speech(message: Message, state: FSMContext) -> None:
+    await reset_state(state)
+    if SPEECH_READY:
+        await message.answer(speech_ui.HELP, reply_markup=tools_kb)
+    else:
+        await message.answer("расшифровка пока не подключена.", reply_markup=main_kb)
 
 
 @dp.message(F.text, ~F.forward_origin, Command("help"))
