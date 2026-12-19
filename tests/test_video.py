@@ -218,6 +218,7 @@ class Formats(unittest.TestCase):
 
 class Flows(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(patch.dict(os.environ, {"CLOUDFLARE_API_TOKEN": ""}))
         self.api = Bot("987654:offline")
         self.addAsyncCleanup(self.api.session.close)
         self.addAsyncCleanup(flow.shutdown)
@@ -255,6 +256,9 @@ class Flows(unittest.IsolatedAsyncioTestCase):
                 return self.meta
             if item.file_id:
                 self.assertEqual((folder / "input.bin").read_bytes(), b"telegram")
+            if kind == "speech":
+                (folder / "speech.mp3").write_bytes(b"audio")
+                return {"seconds": 5}
             (folder / ("result.m4a" if kind == "audio" else "result.mp4")).write_bytes(b"result")
 
         self.enterContext(patch.object(Bot, "__call__", offline))
@@ -411,6 +415,79 @@ class Flows(unittest.IsolatedAsyncioTestCase):
         await self.send(video=UPLOAD)
         self.assertIn("check_sub", self.actions())
         self.worker.assert_not_called()
+
+    async def test_speech_flow(self):
+        import speech
+
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(speech, "DB", Path(tmp) / "quota.sqlite3"))
+        self.enterContext(
+            patch.dict(os.environ, {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "CLOUDFLARE_API_TOKEN": "test-key"})
+        )
+        response = {
+            "text": "Встреча в пять.",
+            "segments": [{"start": 0, "end": 1, "text": "Встреча в пять."}],
+        }
+        api = self.enterContext(patch.object(speech, "request", AsyncMock(return_value=response)))
+        voice = {"file_id": "voice", "file_unique_id": "abc", "duration": 5}
+        await self.send(voice=voice)
+        self.assertIn("Cloudflare", self.last().text)
+        _once, auto, skip = self.actions()
+        api.assert_not_called()
+        await self.send(click=skip)
+        await self.send(click=auto)
+        api.assert_not_called()
+        await self.send(voice=voice)
+        await self.send(click=self.actions()[0])
+        self.assertFalse(speech.consent(310))
+        self.assertIn("Встреча", self.last().text)
+        self.record.assert_any_call(310, "speech:voice")
+        short, notes, txt, srt = self.actions()
+        await self.send(click=txt)
+        self.assertEqual(self.last("sendDocument").document.data.decode(), response["text"])
+        await self.send(click=srt)
+        self.assertIn("-->", self.last("sendDocument").document.data.decode())
+        api.return_value = {"response": "В пять."}
+        await self.send(click=short)
+        await self.send(click=short)
+        self.assertEqual(api.await_count, 2)
+        self.assertEqual(self.last().text, "В пять.")
+        await self.send(click=notes)
+        self.assertEqual(api.await_count, 3)
+        api.return_value = response
+        await self.send(video_note={**voice, "length": 480})
+        await self.send(click=self.actions()[1])
+        self.assertTrue(speech.consent(310))
+        self.record.assert_any_call(310, "speech:circle")
+        await self.send(audio=voice)
+        self.record.assert_any_call(310, "speech:audio")
+        await self.send(document={**voice, "mime_type": "audio/ogg"})
+        self.assertIn("Встреча", self.last().text)
+        await self.send(video=UPLOAD)
+        btn = self.actions()[-1]
+        await self.send(click=btn)
+        self.record.assert_any_call(310, "speech:video")
+        await self.send(click=self.actions()[-1])
+        self.assertEqual(len(self.actions()), 3)
+        await self.send(click=self.actions()[0])
+        self.record.assert_any_call(310, "speech:burn")
+        await self.send(LINK)
+        btn = self.actions("editMessageText")[-1]
+        self.assertTrue(btn.endswith(":speech"))
+        await self.send(click=btn)
+        self.record.assert_any_call(310, "speech:link")
+        before = api.await_count
+        await self.send(voice={**voice, "duration": 301})
+        self.assertIn("5 минут", self.last().text)
+        await self.send(audio={**voice, "file_size": flow.UPLOAD_LIMIT + 10})
+        self.assertIn("20 МБ", self.last().text)
+        self.sub.return_value = False
+        await self.send(voice=voice)
+        self.assertIn("check_sub", self.actions())
+        await self.send("/privacy")
+        await self.send(click=self.actions()[0])
+        self.assertFalse(speech.consent(310))
+        self.assertEqual(api.await_count,before)
 
 
 class VideoCaption(unittest.TestCase):

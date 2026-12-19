@@ -99,6 +99,70 @@ def options(info):
     return choices, duration
 
 
+def speech_track(path, section=None):
+    """Use a bounded decode. File metadata and Telegram durations can be incorrect."""
+    import imageio_ffmpeg
+
+    exe = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
+    cmd = [
+        exe,
+        "-hide_banner",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-y",
+        "-filter_threads",
+        "1",
+        "-threads",
+        "1",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-format_whitelist",
+        "mov,matroska,webm,mpegts,mp3,aac,ogg,flv,wav,flac,aiff,asf",
+        "-max_pixels",
+        "16777216",
+    ]
+    if section:
+        cmd.extend(["-ss", str(section[0])])
+    duration = min(301, section[1]) if section else 301
+    cmd.extend(
+        [
+            "-i",
+            str(path),
+            "-t",
+            str(duration),
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-map_metadata",
+            "-1",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-threads",
+            "1",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "32k",
+            "-progress",
+            "pipe:1",
+            "speech.mp3",
+        ]
+    )
+    proc = subprocess.run(cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    times = [
+        int(x[12:]) for x in proc.stdout.splitlines() if x.startswith(b"out_time_us=") and x[12:].isdigit()
+    ]
+    if proc.returncode or not times or not max(times) or not Path("speech.mp3").is_file():
+        raise MediaError("no_audio")
+    # MP3 includes a small encoder delay.
+    if max(times) > 300_150_000:
+        raise MediaError("long_audio")
+    return {"seconds": min(300, max(1, math.ceil(max(times) / 1_000_000 - 0.06)))}
+
+
 def convert(paths, kind, copy_video=False, title=None, section=None):
     import imageio_ffmpeg
 
@@ -123,7 +187,60 @@ def convert(paths, kind, copy_video=False, title=None, section=None):
     if kind == "audio":
         cmd += ["-vn", "-map", "0:a:0"]
     else:
-        if title:
+        if title and "srt" in title:
+            from timed_titles import make_track
+
+            # Probe a scaled, rotation-corrected frame to compute the caption safe area.
+            scale = r"scale='min(iw,960)':'min(ih,960)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"
+            probe = subprocess.run(
+                cmd
+                + [
+                    "-map",
+                    "0:v:0",
+                    "-vf",
+                    scale,
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "png",
+                    "-",
+                ],
+                capture_output=True,
+                check=False,
+            )
+            if probe.returncode or not probe.stdout.startswith(b"\x89PNG"):
+                raise MediaError("convert")
+            w = int.from_bytes(probe.stdout[16:20], "big")
+            h = int.from_bytes(probe.stdout[20:24], "big")
+            if min(w, h) < 144:
+                raise MediaError("convert")
+            overlay = make_track(title["srt"], title["style"], w, h)
+            filters = f"[0:v]{scale},fps=25[base];[base][{len(paths)}:v]{overlay}[video]"
+            cmd += [
+                "-protocol_whitelist",
+                "file",
+                "-f",
+                "concat",
+                "-safe",
+                "1",
+                "-i",
+                "track.ffconcat",
+                "-filter_complex_threads",
+                "1",
+                "-filter_complex",
+                filters,
+                "-map",
+                "[video]",
+                "-t",
+                "300",
+                "-maxrate",
+                "1050k",
+                "-bufsize",
+                "2100k",
+            ]
+        elif title:
             from video_caption import title_layer
 
             if not title.get("width") or not title.get("height"):
@@ -191,12 +308,16 @@ def convert(paths, kind, copy_video=False, title=None, section=None):
         raise MediaError("large")
 
 
-def run(url, kind, layout=None, text=None, background="dark"):
+def run(url, kind, layout=None, text=None, background="dark", subtitles=None):
+    if subtitles and (layout or not kind.isdigit() or len(subtitles["srt"]) > 150000):
+        raise MediaError("convert")
     if url is None:
-        if not layout and kind != "note":
+        if kind == "speech":
+            return speech_track(Path("input.bin"))
+        if not layout and not subtitles and kind != "note":
             raise MediaError("link")
         title = {"layout": layout, "text": text, "background": background} if layout else None
-        convert([Path("input.bin")], kind, title=title)
+        convert([Path("input.bin")], kind, title=subtitles or title)
         return {"ok": True}
     from yt_dlp import YoutubeDL
     from yt_dlp.downloader import get_suitable_downloader
@@ -273,6 +394,10 @@ def run(url, kind, layout=None, text=None, background="dark"):
                     "duration": duration,
                     "sizes": {k: sum(size(f, duration) for f in fs) for k, fs in choices.items()},
                 }
+            if kind == "speech" and duration > 300:
+                raise MediaError("long_audio")
+            if kind == "speech" and "audio" in choices:
+                choices["speech"] = choices["audio"]
             if kind not in choices:
                 raise MediaError("changed")
             streams = choices[kind]
@@ -300,6 +425,8 @@ def run(url, kind, layout=None, text=None, background="dark"):
                 if not ok or not path.is_file():
                     raise MediaError("missing")
                 paths.append(path)
+            if kind == "speech":
+                return speech_track(paths[0], section)
             f = streams[0]
             title = (
                 {
@@ -312,7 +439,7 @@ def run(url, kind, layout=None, text=None, background="dark"):
                 if layout
                 else None
             )
-            convert(paths, kind, avc(f), title, section)
+            convert(paths, kind, avc(f), subtitles or title, section)
             return {"ok": True}
     except DownloadError as exc:
         cause = str(exc).lower()

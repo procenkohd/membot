@@ -360,7 +360,7 @@ async def show_grid(message, token, spec, page):
         reply_markup=grid_kb(token, kind, page, current(spec)))
 
 
-def register(dp, main_kb, reset_state, render_image, find_render):
+def register(dp, main_kb, reset_state, render_image, find_render, extra_menu=()):
     async def finish(message, state, bot, uid, spec, edit=None):
         if edit:
             latest = render_store.get(edit["token"], message.chat.id, uid)
@@ -488,7 +488,7 @@ def register(dp, main_kb, reset_state, render_image, find_render):
                 spec.pop("photo", None)
             await finish(message, state, bot, uid, spec, edit)
 
-    menu_texts = {b.text for row in main_kb.keyboard for b in row}
+    menu_texts = {b.text for row in main_kb.keyboard for b in row}.union(extra_menu)
 
     @dp.message(Studio.waiting, lambda m: m.text not in menu_texts or bool(m.forward_origin))
     async def receive(message, state, bot):

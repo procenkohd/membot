@@ -49,6 +49,8 @@ from memegen import (
 import stats
 import studio
 import video_flow
+import speech
+import speech_ui
 import usage_stats
 import submission_queue
 import chatflow
@@ -119,6 +121,10 @@ class SubscriptionGateMiddleware(BaseMiddleware):
                 and event.from_user.id == ADMIN_ID
                 and (event.text or "").split(" ")[0].split("@")[0] in ("/stats", "/feedback")):
             return await handler(event, data)
+        if (isinstance(event, Message) and event.text == "/privacy" and not event.forward_origin
+                and event.chat.type == "private") or (
+                isinstance(event, CallbackQuery) and event.data == "speech:forget"):
+            return await handler(event, data)
         if isinstance(event, CallbackQuery) and (event.data or "").split(":")[0] == "check_sub":
             return await handler(event, data)
 
@@ -178,17 +184,41 @@ BTN_HARDER = "☠️ Сделай жёстче"
 BTN_SMARTER = "🧠 Сделай интеллектуальнее"
 BTN_EDIT_TEXT = "✏️ Изменить текст"
 
-main_kb = ReplyKeyboardMarkup(
-    keyboard=[[KeyboardButton(text=video_flow.BUTTON)]] + [[KeyboardButton(text=a), KeyboardButton(text=b)] for a, b in (
-        (BTN_CUSTOM_MEME, BTN_RANDOM),
-        ("🏛 Цитата", "🌹 Открытка"),
-        ("📰 Новость", "📜 Документ"),
-        (BTN_CHAT, "🫠 Всратизация"),
-        (BTN_PACKS, BTN_SUBMIT),
-        (studio.FAVORITES, BTN_HELP),
-    )],
-    resize_keyboard=True,
+BTN_FUN = "🤡 Развлекуха"
+BTN_TOOLS = "🛠 Инструменты"
+BTN_HOME = "← Главное меню"
+TOOL_HINTS = {
+    "⭕️ Кружок": "пришли видео или ссылку и нажми «Кружок». возьму первую минуту и центр кадра.",
+    "🎬 Видеомем": "пришли видео и жми «Сделать видеомем». если кидаешь ссылку, сначала скачай ролик здесь.",
+    "🎵 Только звук": "кинь ссылку на ролик и выбери «Только звук».",
+}
+SPEECH_READY = speech.enabled() and bool(SUBSCRIPTION_CHANNEL_ID)
+if SPEECH_READY:
+    TOOL_HINTS[speech_ui.BUTTON] = speech_ui.HELP
+    TOOL_HINTS["💬 Субтитры"] = (
+        "пришли видео или ссылку и нажми «🎙 В текст». под расшифровкой жми «🎬 Наложить субтитры» "
+        "и выбери стиль. можно сохранить отдельно файл SRT."
+    )
+
+
+def reply_menu(*rows):
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=text) for text in row] for row in rows],
+        resize_keyboard=True,
+    )
+
+
+main_kb = reply_menu((video_flow.BUTTON,), (BTN_FUN, BTN_TOOLS), (BTN_HELP,))
+fun_kb = reply_menu(
+    (BTN_CHAT,), (BTN_RANDOM, BTN_CUSTOM_MEME), ("🌹 Открытка", "🏛 Цитата"),
+    ("📰 Новость", "📜 Документ"), ("🫠 Всратизация", BTN_PACKS),
+    (studio.FAVORITES, BTN_SUBMIT), (BTN_HOME,),
 )
+tools_kb = reply_menu(
+    *([(speech_ui.BUTTON, "💬 Субтитры")] if SPEECH_READY else []),
+    ("⭕️ Кружок", "🎬 Видеомем"), ("🎵 Только звук",), (BTN_HOME,),
+)
+submenu_texts = {b.text for kb in (fun_kb, tools_kb) for row in kb.keyboard for b in row}
 
 cancel_kb = ui.cancel_kb
 
@@ -423,11 +453,14 @@ class AdminStates(StatesGroup):
 
 
 START_TEXT = (
-    f"{video_flow.HINT}\n\n"
+    f"{video_flow.HINT}\n"
+    + ("🎙 пришли голосовое, кружок или аудио — переведу в текст. пересказ и конспект под ним.\n" if SPEECH_READY else "")
+    + "\n"
     "кидай фотку — подпись придумаю сам.\n"
     "уже придумал? напиши её под фото. одна строка — снизу, две — сверху и снизу.\n\n"
-    "перешли сообщение — сразу сделаю цитату без имени. автора можно дописать потом.\n"
-    "остальное — на кнопках внизу. если потерялся, жми /help."
+    "перешли текст — сразу сделаю цитату без имени. автора можно дописать потом.\n"
+    "🤡 переписка, открытки и мемы — в «Развлекухе».\n"
+    "🛠 всё для видео и звука — в «Инструментах». помощь — /help."
 )
 
 
@@ -563,9 +596,22 @@ async def render_image(renderer, *args, **kwargs):
         return await asyncio.to_thread(renderer, *args, **kwargs)
 
 
-video_flow.register(dp, main_kb, reset_state)
+@dp.message(F.text.in_({BTN_FUN, BTN_TOOLS, BTN_HOME, *TOOL_HINTS}), ~F.forward_origin)
+async def navigate(message: Message, state: FSMContext):
+    await reset_state(state)
+    if message.text == BTN_HOME:
+        await message.answer("главное меню", reply_markup=main_kb)
+    elif message.text == BTN_FUN:
+        await message.answer("что делаем?", reply_markup=fun_kb)
+    elif message.text == BTN_TOOLS:
+        await message.answer("выбери инструмент или просто пришли файл.", reply_markup=tools_kb)
+    else:
+        await message.answer(TOOL_HINTS[message.text], reply_markup=tools_kb)
+
+
+video_flow.register(dp, main_kb, reset_state, submenu_texts)
 dp.shutdown.register(video_flow.shutdown)
-studio.register(dp, main_kb, reset_state, render_image, find_render)
+studio.register(dp, main_kb, reset_state, render_image, find_render, submenu_texts)
 
 
 @dp.message(F.text == BTN_CHAT)
@@ -1488,7 +1534,13 @@ async def main() -> None:
     dp.include_router(chatflow.router)
     dp.include_router(stickers.router)
     bot = Bot(token=BOT_TOKEN)
-    await dp.start_polling(bot)
+    check = asyncio.create_task(speech.check_installation()) if SPEECH_READY else None
+    try:
+        await dp.start_polling(bot)
+    finally:
+        if check:
+            check.cancel()
+            await asyncio.gather(check, return_exceptions=True)
 
 
 if __name__ == "__main__":

@@ -572,10 +572,19 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
     async def test_keyboard_and_return_to_help(self):
         await self.send("/start")
         keyboard = self.latest("sendMessage").reply_markup.keyboard
-        self.assertEqual(len(keyboard), 7)
+        self.assertEqual(len(keyboard), 3)
         self.assertEqual([b.text for b in keyboard[0]], [bot.video_flow.BUTTON])
         self.assertEqual({b.text for row in keyboard for b in row}, {
-            bot.video_flow.BUTTON, *studio.DIRECT, bot.BTN_CHAT, bot.BTN_PACKS, bot.BTN_HELP, bot.BTN_SUBMIT,
+            bot.video_flow.BUTTON, bot.BTN_FUN, bot.BTN_TOOLS, bot.BTN_HELP})
+        await self.send(bot.BTN_TOOLS)
+        tools = self.latest("sendMessage").reply_markup.keyboard
+        self.assertEqual({b.text for row in tools for b in row}, {bot.BTN_HOME, *bot.TOOL_HINTS})
+        await self.send(bot.BTN_HOME)
+        self.assertEqual(self.latest("sendMessage").reply_markup.keyboard, keyboard)
+        await self.send(bot.BTN_FUN)
+        fun = self.latest("sendMessage").reply_markup.keyboard
+        self.assertEqual({b.text for row in fun for b in row}, {
+            bot.BTN_HOME, *studio.DIRECT, bot.BTN_CHAT, bot.BTN_PACKS, bot.BTN_SUBMIT,
             bot.BTN_CUSTOM_MEME, bot.BTN_RANDOM, studio.FAVORITES})
         await self.send("🏛 Цитата")
         await self.send(bot.BTN_HELP)

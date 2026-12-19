@@ -20,6 +20,8 @@ from aiogram.filters import StateFilter
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 
+import speech
+import speech_ui
 import ui
 import usage_stats
 from video_caption import BACKGROUNDS, LAYOUTS, MAX_TEXT
@@ -40,7 +42,9 @@ HELP = (
     "присылай открытые ролики, которые можно скачивать."
 )
 ERRORS = {
-    "upload": "бот может забрать из Telegram видео до 20 МБ. пришли файл поменьше или ссылку на ролик.",
+    "no_audio": "не нашёл звуковую дорожку. пришли запись с голосом.",
+    "long_audio": "расшифровываю до 5 минут за раз. пришли отрывок покороче.",
+    "upload": "бот может забрать из Telegram файл до 20 МБ. пришли файл поменьше или ссылку на ролик.",
     "link": "пришли ссылку на один ролик из YouTube, Instagram, TikTok или ВК. подойдёт и из «Поделиться».",
     "short": "не удалось раскрыть короткую ссылку. открой ролик в браузере и пришли адрес из верхней строки.",
     "many": "вижу несколько ссылок. пришли один ролик за раз.",
@@ -76,6 +80,13 @@ class Session:
     text: str = ""
     quality: str = ""
     background: str = "dark"
+
+    pending_consent: bool = False
+    source: str = "link"
+    sub_style: str = ""
+    transcript: str = field(default="", repr=False)
+    srt: str = field(default="", repr=False)
+    summaries: dict = field(default_factory=dict, repr=False)
 
     @property
     def site(self):
@@ -170,6 +181,8 @@ def keyboard(item, sent=None):
     ]
     if extras:
         rows.append(extras)
+    if speech_ui.available(item):
+        rows.append([button(item, "speech", speech_ui.BUTTON)])
     return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
@@ -181,6 +194,8 @@ async def worker(folder, item, kind, layout=None):
         "text": item.text if layout else None,
         "background": item.background,
     }
+    if item.sub_style:
+        command["subtitles"] = {"srt": item.srt, "style": item.sub_style}
     env = {
         "PATH": os.environ.get("PATH", os.defpath),
         "HOME": str(folder),
@@ -221,7 +236,7 @@ async def worker(folder, item, kind, layout=None):
     return result
 
 
-async def deliver(message, item, kind, folder, layout):
+async def prepare(message, item, kind, folder, layout):
     if item.file_id:
         path = folder / "input.bin"
         file_info = await message.bot.get_file(item.file_id)
@@ -230,7 +245,11 @@ async def deliver(message, item, kind, folder, layout):
         await message.bot.download_file(file_info.file_path, destination=path, timeout=90)
         if path.stat().st_size > UPLOAD_LIMIT:
             raise MediaError("upload")
-    await worker(folder, item, kind, layout)
+    return await worker(folder, item, kind, layout)
+
+
+async def deliver(message, item, kind, folder, layout):
+    await prepare(message, item, kind, folder, layout)
     path = folder / ("result.m4a" if kind == "audio" else "result.mp4")
     if not path.is_file() or not path.stat().st_size:
         raise MediaError("failed")
@@ -257,16 +276,56 @@ async def deliver(message, item, kind, folder, layout):
             supports_streaming=True,
             caption=caption,
             parse_mode="HTML",
-            reply_markup=keyboard(item, kind),
+            reply_markup=None if item.sub_style else keyboard(item, kind),
             request_timeout=120,
         )
+    if item.sub_style:
+        usage_stats.record(item.uid, "speech:burn")
+        return
     usage_stats.record(item.uid, "download:" + item.site)
     usage_stats.record(
         item.uid, "download:" + ("meme" if layout else kind if not kind.isdigit() else "video")
     )
 
 
+speech_gate = asyncio.Semaphore(2)
+
+
+async def process_speech(message, item, status, kind):
+    try:
+        if kind == "speech":
+            async with gate:
+                with tempfile.TemporaryDirectory(prefix="nik-speech-") as tmp:
+                    folder = Path(tmp)
+                    info = await prepare(message, item, kind, folder, None)
+                    track = folder / "speech.mp3"
+                    if not track.is_file() or not 0 < track.stat().st_size <= 1_300_000:
+                        raise MediaError("no_audio")
+                    # Retain only the compressed sound while waiting for the API.
+                    audio = track.read_bytes()
+            async with speech_gate:
+                await speech_ui.finish(message, item, kind, audio, info["seconds"])
+        else:
+            async with speech_gate:
+                await speech_ui.finish(message, item, kind)
+    except speech.SpeechError as exc:
+        await status.edit_text(str(exc))
+    except MediaError as exc:
+        await status.edit_text(ERRORS.get(str(exc), ERRORS["failed"]))
+    except Exception as exc:  # noqa: BLE001 - never log user audio or credentials
+        log.warning("Speech processing failed: %s", type(exc).__name__)
+        await status.edit_text("не получилось обработать запись. попробуй позже.")
+    else:
+        try:
+            await status.delete()
+        except TelegramAPIError:
+            pass
+
+
 async def process(message, item, status, kind, layout=None):
+    if kind in {"speech", "short", "notes"}:
+        await process_speech(message, item, status, kind)
+        return
     try:
         async with gate:
             if (status.text or "").startswith("⏳"):
@@ -318,13 +377,15 @@ def finished(uid, task):
 
 async def enqueue(message, item, kind="inspect", layout=None):
     if item.uid in jobs:
-        await message.answer("твой ролик ещё обрабатывается. дождись результата.")
+        await message.answer("предыдущий файл ещё обрабатывается. дождись результата.")
         return
     if len(jobs) >= MAX_REQUESTS:
         await message.answer("очередь заполнена, попробуй чуть позже")
         return
     label = "🔍 проверяю ссылку…" if kind == "inspect" else "🎬 готовлю файл…"
-    if jobs:
+    if kind in {"speech", "short", "notes"}:
+        label = "🎙 разбираю речь…" if kind == "speech" else "📝 читаю расшифровку…"
+    elif jobs:
         label = f"⏳ в очереди перед тобой — {len(jobs)}"
 
     async def job():
@@ -343,8 +404,61 @@ async def shutdown():
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
-def register(dp, main_kb, reset_state):
-    menu = {b.text for row in main_kb.keyboard for b in row}
+async def start_speech(message, item):
+    if item.duration > speech.MAX_SECONDS:
+        await message.answer(ERRORS["long_audio"])
+    elif speech.consent(item.uid):
+        await enqueue(message, item, "speech")
+    else:
+        item.pending_consent = True
+        await speech_ui.ask(message, item)
+
+
+def register(dp, main_kb, reset_state, extra_menu=()):
+    menu = {b.text for row in main_kb.keyboard for b in row}.union(extra_menu)
+
+    @dp.message(
+        StateFilter(None),
+        F.chat.type == "private",
+        F.voice | F.video_note | F.audio | F.document.mime_type.startswith("audio/"),
+        flags={"video_subscriber": True},
+    )
+    async def sound(message):
+        if not speech.enabled():
+            await message.answer("расшифровка пока не подключена.")
+            return
+        media = message.voice or message.video_note or message.audio or message.document
+        if (media.file_size or 0) > UPLOAD_LIMIT:
+            await message.answer("для расшифровки нужен файл до 20 МБ.")
+            return
+        item = keep(message.from_user.id, None, media.file_id)
+        item.duration = getattr(media, "duration", 0) or 0
+        item.source = "voice" if message.voice else "circle" if message.video_note else "audio"
+        await start_speech(message, item)
+
+    @dp.message(F.chat.type == "private", ~F.forward_origin, F.text == "/privacy")
+    async def privacy(message):
+        auto = speech.consent(message.from_user.id)
+        markup = (
+            InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="Спрашивать каждый раз", callback_data="speech:forget")]
+                ]
+            )
+            if auto
+            else None
+        )
+        await message.answer(
+            speech_ui.DISCLOSURE
+            + ("\n\nавторасшифровка включена." if auto else "\n\nсейчас спрашиваю перед отправкой."),
+            reply_markup=markup,
+        )
+
+    @dp.callback_query(F.data == "speech:forget", F.message.chat.type == "private")
+    async def forget(callback):
+        speech.consent(callback.from_user.id, False)
+        await callback.answer("авторасшифровка отключена", show_alert=True)
+        await callback.message.edit_text("теперь буду спрашивать перед отправкой в Cloudflare.")
 
     @dp.message(
         F.text == BUTTON, ~F.forward_origin, F.chat.type == "private", flags={"video_subscriber": True}
@@ -380,10 +494,13 @@ def register(dp, main_kb, reset_state):
             return
         item = keep(message.from_user.id, None, video.file_id)
         item.sizes = {"note": 0}
+        item.source = "video"
+        item.duration = getattr(video, "duration", 0) or 0
         markup = InlineKeyboardMarkup(
             inline_keyboard=[
                 [button(item, "note", "⭕️ Сделать кружок")],
                 [button(item, "edit0", "📝 Сделать видеомем")],
+                *([[button(item, "speech", speech_ui.BUTTON)]] if speech_ui.available(item) else []),
             ]
         )
         await message.answer(
@@ -399,6 +516,38 @@ def register(dp, main_kb, reset_state):
         item = lookup(uid, key)
         if not item or callback.message.chat.id != uid:
             await callback.answer("кнопка устарела. пришли видео или ссылку заново", show_alert=True)
+            return
+        if action in speech_ui.ACTIONS:
+            if await state.get_state():
+                await callback.answer("сначала заверши текущее действие или нажми «Отмена»", show_alert=True)
+                return
+            if not speech_ui.available(item):
+                await callback.answer("для этой записи расшифровка недоступна", show_alert=True)
+                return
+            await callback.answer()
+            if action in {"once", "auto", "skip"}:
+                if not item.pending_consent:
+                    return
+                item.pending_consent = False
+                await callback.message.edit_text("отменил" if action == "skip" else "разрешение получено")
+                if action == "skip":
+                    return
+                if action == "auto":
+                    speech.consent(uid, True)
+                await enqueue(callback.message, item, "speech")
+            elif action == "speech":
+                if item.transcript:
+                    await speech_ui.show(callback.message, item)
+                else:
+                    await start_speech(callback.message, item)
+            elif item.srt and action == "styles" and speech_ui.quality(item):
+                await callback.message.answer("какие субтитры наложить?", reply_markup=speech_ui.styles(item))
+            elif item.srt and action in speech_ui.STYLES and speech_ui.quality(item):
+                await enqueue(callback.message, replace(item, sub_style=action), speech_ui.quality(item))
+            elif item.transcript and action in {"short", "notes"}:
+                await enqueue(callback.message, item, action)
+            elif item.transcript and (action == "txt" or (action == "srt" and item.srt)):
+                await speech_ui.download(callback.message, item, action)
             return
         if (action == "edit0" and item.file_id) or (
             action.startswith("edit") and action[4:].isdigit() and action[4:] in item.sizes
@@ -453,6 +602,7 @@ def register(dp, main_kb, reset_state):
         edit = keep(item.uid, item.url, item.file_id)
         edit.text, edit.quality = text, data["video_quality"]
         edit.sizes, edit.title = item.sizes, item.title
+        edit.duration, edit.source = item.duration, item.source
         await message.answer("подпись принял", reply_markup=main_kb)
         await message.answer(
             "выбери фон под текстом, затем нажми, куда поставить подпись.\n"

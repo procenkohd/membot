@@ -16,6 +16,11 @@ except ZoneInfoNotFoundError:
     # Minimal hosting images may omit the system IANA database.
     TZ = timezone(timedelta(hours=3), "МСК")
 LABELS = {
+    "speech:burn": "Видео с субтитрами",
+    "speech:voice": "Текст из голосового", "speech:circle": "Текст из кружка",
+    "speech:audio": "Текст из аудио", "speech:video": "Текст из видео",
+    "speech:link": "Текст по ссылке", "speech:short": "Краткий пересказ",
+    "speech:notes": "Конспект", "speech:txt": "Скачать текст", "speech:srt": "Скачать субтитры",
     "shared_start": "Запуск по ссылке с результата",
     "download:tg": "Входящее видео из Telegram",
     "download:yt": "YouTube · файлы", "download:ig": "Instagram · файлы",
