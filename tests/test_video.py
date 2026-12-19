@@ -1,6 +1,8 @@
 """Offline Telegram flow, source selection and real FFmpeg output tests."""
 
 import asyncio
+import contextlib
+import io
 import os
 import subprocess
 import tempfile
@@ -32,6 +34,79 @@ UPLOAD = {
 
 
 class Formats(unittest.TestCase):
+    def test_youtube_saved_format_to_real_ffmpeg(self):
+        from yt_dlp.networking import Response
+
+        page = links.canonical(LINK)
+        url = "https://r1.googlevideo.com/videoplayback?id=fixture"
+        ticket = worker.youtube_ticket({"url": url, "protocol": "https"}, page)
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            subprocess.run(
+                [imageio_ffmpeg.get_ffmpeg_exe(), "-loglevel", "error", "-f", "lavfi", "-i",
+                 "color=s=160x90:r=5", "-f", "lavfi", "-i", "sine=frequency=440", "-t", "1",
+                 "-c:v", "libx264", "-c:a", "aac", "sample.mp4"],
+                check=True,
+            )
+            data = Path("sample.mp4").read_bytes()
+            response = Response(io.BytesIO(data), url, {"Content-Length": str(len(data))})
+            with (
+                patch("yt_dlp.YoutubeDL.YoutubeDL.urlopen", return_value=response) as http,
+                patch("yt_dlp.YoutubeDL.YoutubeDL.extract_info") as inspect,
+            ):
+                result = worker.run(page, "speech", speech_source=ticket)
+                self.assertEqual(http.call_args.args[0].url, url)
+                inspect.assert_not_called()
+                self.assertEqual(Path("selected.bin").read_bytes(), data)
+                self.assertGreater(Path("speech.mp3").stat().st_size, 0)
+                self.assertGreater(result["seconds"], 0)
+
+    def test_youtube_download_then_transcribe(self):
+        page = links.canonical(LINK)
+        video = {
+            "url": "https://r1.googlevideo.com/videoplayback?id=example", "protocol": "https",
+            "acodec": "aac", "vcodec": "avc1", "height": 360, "filesize": 1000,
+            "http_headers": {"User-Agent": "player", "Cookie": "example", "Authorization": "example"},
+        }
+        audio = dict(video, url=video["url"] + "2", vcodec="none", filesize=100)
+        info = {"duration": 12, "formats": [
+            audio, dict(video, height=720, filesize=4000), dict(video, acodec="none", filesize=200),
+            dict(video, has_drm=True, filesize=10), video,
+        ]}
+        self.assertIs(worker.youtube_speech_source(info, 12), video)
+        self.assertIs(worker.youtube_speech_source({"formats": [audio, dict(video, acodec="none")]}, 12), audio)
+        self.assertIsNone(worker.youtube_ticket(dict(video, url="https://invalid.org/videoplayback"), page))
+        self.assertIsNone(worker.youtube_ticket(dict(video, url="https://r.googlevideo.com@localhost/videoplayback"), page))
+
+        def download(filename, fmt):
+            self.assertEqual(fmt["url"], video["url"])
+            Path(filename).write_bytes(b"downloaded mp4")
+            return True, True
+
+        def decode(path, section=None):
+            self.assertEqual(path.read_bytes(), b"downloaded mp4")
+            return {"seconds": 12}
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            contextlib.chdir(tmp),
+            patch("yt_dlp.YoutubeDL.YoutubeDL.extract_info", return_value=info) as inspect,
+            patch("yt_dlp.YoutubeDL.YoutubeDL.dl", side_effect=download) as dl,
+            patch.object(worker, "speech_track", side_effect=decode),
+        ):
+            result = worker.run(page, "inspect")
+            src = result["speech_source"]
+            self.assertEqual(src["http_headers"], {"User-Agent": "player"})
+            dl.assert_not_called()
+            self.assertEqual(worker.run(page, "speech", speech_source=src), {"seconds": 12})
+            inspect.assert_called_once()
+            dl.assert_called_once()
+            # A different page cannot use the saved download. Recheck duration first.
+            inspect.return_value = dict(info, duration=301)
+            with self.assertRaisesRegex(worker.MediaError, "long_audio"):
+                worker.run(page, "speech", speech_source=dict(src, webpage_url="other"))
+            dl.assert_called_once()
+            self.assertNotIn("speech_source", worker.run(page, "inspect"))
+
     def test_links(self):
         for url, site in (
             (LINK, "yt"),

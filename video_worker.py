@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from video_links import MediaError, canonical, platform, resolve
 
@@ -97,6 +98,43 @@ def options(info):
     if not choices:
         raise MediaError("large")
     return choices, duration
+
+
+def youtube_speech_source(info, duration):
+    """Prefer a small video with sound. Don't fetch silent video for split formats."""
+    candidates = []
+    for f in info.get("formats") or [info]:
+        if not f.get("url") or f.get("has_drm") or f.get("acodec") in (None, "none"):
+            continue
+        if f.get("protocol") not in ("https", "m3u8_native"):
+            continue
+        audio_only = f.get("vcodec") == "none"
+        limit = SOURCE_LIMIT if audio_only else LIMIT
+        total = size(f, duration)
+        if total > limit or (not audio_only and (f.get("height") or 0) > 1080):
+            continue
+        candidates.append(((audio_only, f["protocol"] != "https", total or limit, f.get("height") or 0), f))
+    return min(candidates, key=lambda pair: pair[0])[1] if candidates else None
+
+
+def youtube_ticket(source, page):
+    """Only keep the short-lived HTTPS media URL and ordinary playback headers in RAM."""
+    if not source or source.get("protocol") != "https" or source.get("has_drm") or source.get("fragments"):
+        return None
+    address = source.get("url", "")
+    try:
+        target = urlsplit(address)
+        if (len(address) > 8192 or target.scheme != "https" or target.hostname != target.netloc
+                or not target.netloc.endswith(".googlevideo.com") or target.path != "/videoplayback"):
+            return None
+    except ValueError:
+        return None
+    headers = {
+        k: v for k, v in (source.get("http_headers") or {}).items()
+        if k.lower() in {"user-agent", "accept", "accept-language", "referer", "origin"}
+        and isinstance(v, str) and len(v) < 1024
+    }
+    return {"webpage_url": page, "url": address, "protocol": "https", "http_headers": headers}
 
 
 def speech_track(path, section=None):
@@ -308,7 +346,7 @@ def convert(paths, kind, copy_video=False, title=None, section=None):
         raise MediaError("large")
 
 
-def run(url, kind, layout=None, text=None, background="dark", subtitles=None):
+def run(url, kind, layout=None, text=None, background="dark", subtitles=None, speech_source=None):
     if subtitles and (layout or not kind.isdigit() or len(subtitles["srt"]) > 150000):
         raise MediaError("convert")
     if url is None:
@@ -363,6 +401,22 @@ def run(url, kind, layout=None, text=None, background="dark", subtitles=None):
     }
     try:
         with YoutubeDL(params) as ydl:
+            if (kind == "speech" and url.startswith("https://www.youtube.com/watch?")
+                    and speech_source and speech_source.get("webpage_url") == url):
+                cached = youtube_ticket(speech_source, url)
+                if cached:
+                    path = Path("selected.bin")
+                    try:
+                        ok, _ = ydl.dl(str(path), cached)
+                    except DownloadError as exc:
+                        # Expired media links need a fresh format lookup. Don't retry a challenge.
+                        if "http error 403" not in str(exc).lower():
+                            raise
+                        ok = False
+                    if ok and path.is_file():
+                        return speech_track(path)
+                    path.unlink(missing_ok=True)
+                    Path("selected.bin.part").unlink(missing_ok=True)
             if url.startswith("https://vk.com/wall"):
                 post = ydl.extract_info(url, download=False, process=False)
                 videos = set()
@@ -387,16 +441,24 @@ def run(url, kind, layout=None, text=None, background="dark", subtitles=None):
                 section = (start, end - start)
                 info["duration"] = section[1]
             choices, duration = options(info)
+            source = None
+            if kind in {"inspect", "speech"} and platform(url) == "yt" and duration <= 300:
+                source = youtube_speech_source(info, duration)
             if kind == "inspect":
-                return {
+                result = {
                     "resolved_url": url,
                     "title": " ".join((info.get("title") or "Видео").split())[:110],
                     "duration": duration,
                     "sizes": {k: sum(size(f, duration) for f in fs) for k, fs in choices.items()},
                 }
+                if source and not section:
+                    result["speech_source"] = youtube_ticket(source, url)
+                return result
             if kind == "speech" and duration > 300:
                 raise MediaError("long_audio")
-            if kind == "speech" and "audio" in choices:
+            if kind == "speech" and source:
+                choices["speech"] = [source]
+            elif kind == "speech" and "audio" in choices:
                 choices["speech"] = choices["audio"]
             if kind not in choices:
                 raise MediaError("changed")

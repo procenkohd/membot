@@ -99,6 +99,7 @@ class Session:
     retry_at: float | None = None
     # Telegram handles only, scoped to this user's short-lived link session.
     delivered: dict[str, str] = field(default_factory=dict, repr=False)
+    speech_source: dict | None = field(default=None, repr=False)
 
     @property
     def site(self):
@@ -208,6 +209,8 @@ async def worker(folder, item, kind, layout=None):
     }
     if item.sub_style:
         command["subtitles"] = {"srt": item.srt, "style": item.sub_style}
+    if kind == "speech" and item.site == "yt" and item.speech_source:
+        command["speech_source"] = item.speech_source
     env = {
         "PATH": os.environ.get("PATH", os.defpath),
         "HOME": str(folder),
@@ -337,6 +340,12 @@ async def process_speech(message, item, status, kind):
                         raise MediaError("no_audio")
                     # Retain only the compressed sound while waiting for the API.
                     audio = track.read_bytes()
+            if item.site == "yt":
+                item.speech_source = None
+                try:
+                    await status.edit_text("🎙 звук готов, расшифровываю…")
+                except TelegramAPIError:
+                    pass
             async with speech_gate:
                 await speech_ui.finish(message, item, kind, audio, info["seconds"])
         else:
@@ -371,6 +380,8 @@ async def process(message, item, status, kind, layout=None):
                     if info.get("resolved_url") and platform(info["resolved_url"]) == item.site:
                         item.url = canonical(info["resolved_url"])
                     item.sizes, item.title, item.duration = info["sizes"], info["title"], info["duration"]
+                    if item.site == "yt" and speech.enabled():
+                        item.speech_source = info.get("speech_source")
                     choices = [q for q in item.sizes if q.isdigit()]
                     if len(choices) != 1:
                         duration = (
@@ -434,6 +445,8 @@ async def enqueue(message, item, kind="inspect", layout=None):
     label = "🔍 проверяю ссылку…" if kind == "inspect" else "🎬 готовлю файл…"
     if kind in {"speech", "short", "notes"}:
         label = "🎙 разбираю речь…" if kind == "speech" else "📝 читаю расшифровку…"
+        if kind == "speech" and item.site == "yt":
+            label = "🎬 извлекаю звук из видео…" if item.delivered else "📥 скачиваю запись с YouTube…"
     elif jobs:
         label = f"⏳ в очереди перед тобой — {len(jobs)}"
 
