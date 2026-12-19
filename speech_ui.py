@@ -18,8 +18,9 @@ HELP = (
     f"{INTRO}\n\n"
     "1. перешли мне голосовое, кружок или аудиофайл. в меню заходить не нужно.\n"
     "для видео — отправь ролик или ссылку и нажми «🎙 В текст» под моим ответом. "
-    "на YouTube выбирать качество для расшифровки не нужно, я сам скачаю запись.\n\n"
-    "2. в первый раз нажми «Только эту запись». если хочешь, чтобы дальше я расшифровывал "
+    "на YouTube выбирать качество не нужно. если скачать ролик не получится, "
+    "нажми «Текст из субтитров», когда появится эта кнопка. так можно получить готовые субтитры YouTube.\n\n"
+    "2. если спрошу разрешение на обработку звука, нажми «Только эту запись». если хочешь, чтобы дальше я расшифровывал "
     "без вопросов, выбери «Разрешить и запомнить». вернуть запрос можно в /privacy.\n\n"
     "3. пришлю расшифровку. под ней можно выбрать, что делать дальше.\n\n"
     "🤏 «Короче, чё там?» — суть в паре предложений.\n"
@@ -31,8 +32,12 @@ HELP = (
 DISCLOSURE = (
     "для расшифровки отправлю звук в Cloudflare. если попросишь пересказ или конспект, туда же отправлю текст."
 )
-PRIVACY = DISCLOSURE + "\n\nпосле обработки удалю свою копию файла. текст для кнопок храню в памяти до 20 минут."
-ACTIONS = {"styles", *STYLES, "speech", "once", "auto", "skip", "short", "notes", "txt", "srt"}
+CAPTIONS_INFO = (
+    "«Текст из субтитров» — отправлю в FreeTranscriptAPI только ID ролика. "
+    "для пересказа или конспекта передам текст в Cloudflare."
+)
+PRIVACY = DISCLOSURE + "\n\n" + CAPTIONS_INFO + "\n\nпосле обработки удалю свою копию файла. текст для кнопок храню в памяти до 20 минут."
+ACTIONS = {"styles", *STYLES, "captions", "speech", "once", "auto", "skip", "short", "notes", "txt", "srt"}
 
 
 def button(item, action, label):
@@ -41,7 +46,8 @@ def button(item, action, label):
 
 def available(item):
     return (
-        speech.enabled() and (item.file_id or "audio" in item.sizes) and item.duration <= speech.MAX_SECONDS
+        speech.enabled() and item.duration <= speech.MAX_SECONDS
+        and bool(item.file_id or "audio" in item.sizes or item.transcript)
     )
 
 

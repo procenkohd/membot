@@ -59,7 +59,7 @@ def consent(uid, remember=None):
         return bool(db.execute("SELECT 1 FROM consent WHERE uid=?", (uid,)).fetchone())
 
 
-def reserve(uid, units, seconds=0):
+def reserve(uid, units, seconds=0, *, pending_duration=False, count_call=True):
     """Debit immediately before each external request, including ambiguous timeouts."""
     day = datetime.now(timezone.utc)  # noqa: UP017
     day = day.date().isoformat()
@@ -69,12 +69,12 @@ def reserve(uid, units, seconds=0):
         used, calls = db.execute(
             "SELECT seconds,calls FROM budget WHERE day=? AND uid=?", (day, uid)
         ).fetchone() or (0, 0)
-        if used + seconds > DAILY_SECONDS:
+        if used + seconds > DAILY_SECONDS or (pending_duration and used >= DAILY_SECONDS):
             left = DAILY_SECONDS - used
             raise SpeechError(
                 f"на сегодня осталось {left // 60}:{left % 60:02} из 10 минут. лимит обновится в 03:00 мск."
             )
-        if calls >= 60:
+        if count_call and calls >= 60:
             raise SpeechError("на сегодня хватит запросов. лимит обновится в 03:00 мск.")
         if (
             db.execute("SELECT coalesce(sum(units),0) FROM budget WHERE day=?", (day,)).fetchone()[0] + units
@@ -82,10 +82,10 @@ def reserve(uid, units, seconds=0):
         ):
             raise SpeechError("бесплатные запросы на сегодня закончились. попробуй после 03:00 мск.")
         db.execute(
-            """INSERT INTO budget VALUES (?,?,?,?,1)
+            """INSERT INTO budget VALUES (?,?,?,?,?)
             ON CONFLICT(day,uid) DO UPDATE SET seconds=seconds+excluded.seconds,
-            units=units+excluded.units, calls=calls+1""",
-            (day, uid, seconds, units),
+            units=units+excluded.units, calls=calls+excluded.calls""",
+            (day, uid, seconds, units, int(count_call)),
         )
 
 

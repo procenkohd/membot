@@ -24,6 +24,7 @@ import speech
 import speech_ui
 import ui
 import usage_stats
+import youtube_text
 from video_caption import BACKGROUNDS, LAYOUTS, MAX_TEXT
 from video_worker import LIMIT, SITES, MediaError, canonical, platform
 
@@ -90,6 +91,7 @@ class Session:
     quality: str = ""
     background: str = "dark"
 
+    captions_offered: bool = False
     pending_consent: bool = False
     source: str = "link"
     sub_style: str = ""
@@ -328,9 +330,27 @@ async def deliver(message, item, kind, folder, layout):
 speech_gate = asyncio.Semaphore(2)
 
 
+def offer_captions(item, key, text, rows):
+    if (key in {"yt_verify", "rate_limit", "timeout"} and speech.enabled()
+            and youtube_text.video_id(item.url) and item.duration <= speech.MAX_SECONDS
+            and not item.transcript):
+        item.captions_offered = True
+        rows.insert(0, [button(item, "captions", "💬 Текст из субтитров")])
+        if key == "yt_verify":
+            text = "YouTube пока не даёт скачать видео. могу достать текст, если у ролика есть субтитры."
+        return text + "\n\n" + speech_ui.CAPTIONS_INFO
+    return text
+
+
 async def process_speech(message, item, status, kind):
     try:
-        if kind == "speech":
+        if kind == "captions":
+            if not item.transcript:
+                async with speech_gate:
+                    item.transcript, item.srt = await youtube_text.read(item.uid, item.url)
+                usage_stats.record(item.uid, "speech:youtube")
+            await speech_ui.show(message, item)
+        elif kind == "speech":
             async with gate:
                 with tempfile.TemporaryDirectory(prefix="nik-speech-") as tmp:
                     folder = Path(tmp)
@@ -354,7 +374,9 @@ async def process_speech(message, item, status, kind):
     except speech.SpeechError as exc:
         await status.edit_text(str(exc))
     except MediaError as exc:
-        await status.edit_text(ERRORS.get(str(exc), ERRORS["failed"]))
+        rows = []
+        text = offer_captions(item, str(exc), ERRORS.get(str(exc), ERRORS["failed"]), rows)
+        await status.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows) if rows else None)
     except Exception as exc:  # noqa: BLE001 - never log user audio or credentials
         log.warning("Speech processing failed: %s", type(exc).__name__)
         await status.edit_text("не получилось обработать запись. попробуй позже.")
@@ -366,7 +388,7 @@ async def process_speech(message, item, status, kind):
 
 
 async def process(message, item, status, kind, layout=None):
-    if kind in {"speech", "short", "notes"}:
+    if kind in {"speech", "short", "notes", "captions"}:
         await process_speech(message, item, status, kind)
         return
     try:
@@ -379,6 +401,7 @@ async def process(message, item, status, kind, layout=None):
                     info = await worker(folder, item, kind)
                     if info.get("resolved_url") and platform(info["resolved_url"]) == item.site:
                         item.url = canonical(info["resolved_url"])
+                    item.captions_offered = False
                     item.sizes, item.title, item.duration = info["sizes"], info["title"], info["duration"]
                     if item.site == "yt" and speech.enabled():
                         item.speech_source = info.get("speech_source")
@@ -417,10 +440,16 @@ async def process(message, item, status, kind, layout=None):
                     rows = keyboard(old, next(reversed(old.delivered))).inline_keyboard
                     text = "по этой ссылке я уже присылал тебе видео. можешь поработать с ним прямо здесь."
                     break
+            if not rows:
+                text = offer_captions(item, key, text, rows)
             text += "\n\nповторить проверку ссылки можно через минуту."
             retry = InlineKeyboardMarkup(inline_keyboard=[
                 *rows, [button(item, "retry", "🔄 Проверить ссылку ещё раз")]
             ])
+        elif item.url and kind.isdigit() and not layout and not item.sub_style:
+            rows = retry.inline_keyboard if retry else []
+            text = offer_captions(item, key, text, rows)
+            retry = InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
         await status.edit_text(text, reply_markup=retry)
     else:
         try:
@@ -443,8 +472,10 @@ async def enqueue(message, item, kind="inspect", layout=None):
         await message.answer("очередь заполнена, попробуй чуть позже")
         return
     label = "🔍 проверяю ссылку…" if kind == "inspect" else "🎬 готовлю файл…"
-    if kind in {"speech", "short", "notes"}:
+    if kind in {"speech", "short", "notes", "captions"}:
         label = "🎙 разбираю речь…" if kind == "speech" else "📝 читаю расшифровку…"
+        if kind == "captions":
+            label = "💬 ищу субтитры YouTube…"
         if kind == "speech" and item.site == "yt":
             label = "🎬 извлекаю звук из видео…" if item.delivered else "📥 скачиваю запись с YouTube…"
     elif jobs:
@@ -600,6 +631,13 @@ def register(dp, main_kb, reset_state, extra_menu=()):
         if action in speech_ui.ACTIONS:
             if await state.get_state():
                 await callback.answer("сначала заверши текущее действие или нажми «Отмена»", show_alert=True)
+                return
+            if action == "captions":
+                if not item.captions_offered or not speech.enabled():
+                    await callback.answer("кнопка устарела. пришли ссылку заново", show_alert=True)
+                    return
+                await callback.answer()
+                await enqueue(callback.message, item, "captions")
                 return
             if not speech_ui.available(item):
                 await callback.answer("для этой записи расшифровка недоступна", show_alert=True)

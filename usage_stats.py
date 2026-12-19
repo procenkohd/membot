@@ -1,9 +1,9 @@
 """Daily feature counters. No photos, message text or Telegram file IDs."""
 import hashlib
 import logging
-from contextlib import closing
 import os
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -16,6 +16,7 @@ except ZoneInfoNotFoundError:
     # Minimal hosting images may omit the system IANA database.
     TZ = timezone(timedelta(hours=3), "МСК")
 LABELS = {
+    "speech:youtube": "Текст из субтитров YouTube",
     "speech:burn": "Видео с субтитрами",
     "speech:voice": "Текст из голосового", "speech:circle": "Текст из кружка",
     "speech:audio": "Текст из аудио", "speech:video": "Текст из видео",

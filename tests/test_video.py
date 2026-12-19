@@ -537,6 +537,77 @@ class Flows(unittest.IsolatedAsyncioTestCase):
         await self.send(LINK)
         self.assertEqual(len(self.actions("editMessageText")), 1)
 
+    async def test_caption_fallback(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(flow.speech, "DB", Path(tmp) / "quota.sqlite3"))
+        self.enterContext(patch.object(flow.speech, "enabled", return_value=True))
+        fetch = self.enterContext(patch.object(flow.youtube_text, "fetch", AsyncMock(return_value={
+            "transcript": [{"start": 0.1, "duration": 3.5, "text": "уже готово"}]
+        })))
+        cloud = self.enterContext(patch.object(flow.speech, "request", AsyncMock(return_value={"response": "суть"})))
+        self.worker.side_effect = worker.MediaError("yt_verify")
+        await self.send(LINK)
+        self.assertIn("FreeTranscriptAPI", self.last("editMessageText").text)
+        captions, retry = self.actions("editMessageText")
+        self.assertTrue(captions.endswith(":captions"))
+        self.assertTrue(retry.endswith(":retry"))
+        fetch.assert_not_called()
+        self.sub.return_value = False
+        await self.send(click=captions)
+        fetch.assert_not_called()
+        self.sub.return_value = True
+        await self.send(click=captions)
+        fetch.assert_awaited_once_with("BaW_jenozKc")
+        self.assertIn("уже готово", self.last().text)
+        self.assertEqual([x.split(":")[-1] for x in self.actions()], ["short", "notes", "txt", "srt"])
+        short, notes, txt, srt = self.actions()
+        await self.send(click=captions)
+        await self.send(click=srt)
+        self.assertEqual(self.last("sendDocument").document.filename, "transcript.srt")
+        await self.send(click=txt)
+        self.assertEqual(self.last("sendDocument").document.filename, "transcript.txt")
+        cloud.assert_not_called()
+        await self.send(click=short)
+        await self.send(click=notes)
+        self.assertEqual(self.last().text, "суть")
+        self.assertEqual(cloud.await_count, 2)
+        fetch.assert_awaited_once()
+        self.worker.assert_awaited_once()
+
+    async def test_no_caption_request_for_other_sites_or_private_video(self):
+        self.enterContext(patch.object(flow.speech, "enabled", return_value=True))
+        fetch = self.enterContext(patch.object(flow.youtube_text, "fetch", AsyncMock()))
+        self.worker.side_effect = worker.MediaError("timeout")
+        await self.send("https://www.instagram.com/reel/ABCDE/")
+        retry, = self.actions("editMessageText")
+        await self.send(click=retry.replace(":retry", ":captions"))
+        self.worker.side_effect = worker.MediaError("private")
+        await self.send(LINK)
+        self.assertIsNone(self.last("editMessageText").reply_markup)
+        fetch.assert_not_called()
+
+    async def test_one_format_fails_and_no_subtitles(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(flow.speech, "DB", Path(tmp) / "quota.sqlite3"))
+        self.enterContext(patch.object(flow.speech, "enabled", return_value=True))
+        self.enterContext(patch.object(flow.youtube_text, "fetch", AsyncMock(return_value={"transcript": []})))
+        self.worker.side_effect = [dict(self.meta, sizes={"360": 20, "audio": 5}), worker.MediaError("yt_verify")]
+        await self.send(LINK)
+        caption = self.actions("editMessageText")[0]
+        self.assertTrue(caption.endswith(":captions"))
+        await self.send(click=caption)
+        self.assertIn("не нашёл", self.last("editMessageText").text)
+        self.assertFalse(flow.lookup(310, caption.split(":")[1]).transcript)
+
+    async def test_captions_after_speech_download_fails(self):
+        self.enterContext(patch.object(flow.speech, "enabled", return_value=True))
+        self.enterContext(patch.object(flow.speech, "consent", return_value=True))
+        self.worker.side_effect = [self.meta, worker.MediaError("yt_verify")]
+        await self.send(LINK)
+        btn = self.actions("editMessageText")[-1]
+        await self.send(click=btn)
+        self.assertTrue(self.actions("editMessageText")[0].endswith(":captions"))
+
     async def test_youtube_challenge_retry(self):
         self.worker.side_effect = [worker.MediaError("yt_verify"), self.meta]
         await self.send(LINK)
