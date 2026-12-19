@@ -101,6 +101,7 @@ class Session:
     retry_at: float | None = None
     # Telegram handles only, scoped to this user's short-lived link session.
     delivered: dict[str, str] = field(default_factory=dict, repr=False)
+    download_sources: dict = field(default_factory=dict, repr=False)
     speech_source: dict | None = field(default=None, repr=False)
 
     @property
@@ -211,6 +212,8 @@ async def worker(folder, item, kind, layout=None):
     }
     if item.sub_style:
         command["subtitles"] = {"srt": item.srt, "style": item.sub_style}
+    if item.site == "yt" and kind in item.download_sources:
+        command["selected"] = item.download_sources[kind]
     if kind == "speech" and item.site == "yt" and item.speech_source:
         command["speech_source"] = item.speech_source
     env = {
@@ -387,6 +390,18 @@ async def process_speech(message, item, status, kind):
             pass
 
 
+def recent_youtube_choices(uid, url):
+    """Reuse only this user's still-active session. Explicit retries always go to the site."""
+    if platform(url) != "yt":
+        return None
+    page = canonical(url)
+    for old in reversed(sessions.values()):
+        if (old.url == page and old.download_sources and not old.text and old.sizes
+                and lookup(uid, old.key) and any(k.isdigit() for k in old.download_sources)):
+            return old
+    return None
+
+
 async def process(message, item, status, kind, layout=None):
     if kind in {"speech", "short", "notes", "captions"}:
         await process_speech(message, item, status, kind)
@@ -403,6 +418,8 @@ async def process(message, item, status, kind, layout=None):
                         item.url = canonical(info["resolved_url"])
                     item.captions_offered = False
                     item.sizes, item.title, item.duration = info["sizes"], info["title"], info["duration"]
+                    if item.site == "yt":
+                        item.download_sources = info.get("download_sources", {})
                     if item.site == "yt" and speech.enabled():
                         item.speech_source = info.get("speech_source")
                     choices = [q for q in item.sizes if q.isdigit()]
@@ -428,6 +445,8 @@ async def process(message, item, status, kind, layout=None):
     except Exception as exc:  # noqa: BLE001 - never include private links or credentials in logs
         key = str(exc) if isinstance(exc, MediaError) else "failed"
         log.warning("Video job failed %s %s %s", item.site, type(exc).__name__, key)
+        if kind in item.download_sources:
+            item.download_sources.pop(kind, None)
         retry = keyboard(item) if item.sizes and item.url and key not in {"changed", "private", "access"} else None
         text = ERRORS.get(key, ERRORS["failed"])
         if item.url and kind == "inspect" and key in {"yt_verify", "rate_limit", "timeout"}:
@@ -571,6 +590,13 @@ def register(dp, main_kb, reset_state, extra_menu=()):
         if not url:
             many = len(_urls(message.text, message.entities)) > 1
             await message.answer(ERRORS["many" if many else "link"])
+            return
+        old = recent_youtube_choices(message.from_user.id, url)
+        if old:
+            await message.answer(
+                f"🎬 YouTube\n{old.title}\n\nуже нашёл этот ролик. выбирай качество или формат.",
+                reply_markup=keyboard(old), parse_mode=None,
+            )
             return
         await enqueue(message, keep(message.from_user.id, url))
 
@@ -719,6 +745,7 @@ def register(dp, main_kb, reset_state, extra_menu=()):
         # A separate ticket keeps the text of older layout buttons intact.
         edit = keep(item.uid, item.url, item.file_id)
         edit.delivered = item.delivered.copy()
+        edit.download_sources = item.download_sources.copy()
         edit.text, edit.quality = text, data["video_quality"]
         edit.sizes, edit.title = item.sizes, item.title
         edit.duration, edit.source = item.duration, item.source

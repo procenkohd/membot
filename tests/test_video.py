@@ -60,6 +60,60 @@ class Formats(unittest.TestCase):
                 self.assertGreater(Path("speech.mp3").stat().st_size, 0)
                 self.assertGreater(result["seconds"], 0)
 
+    def test_selected_youtube_quality_with_separate_audio(self):
+        from yt_dlp.networking import Response
+
+        page = links.canonical(LINK)
+        url = "https://r1.googlevideo.com/videoplayback?id="
+        video = {"protocol": "https", "url": url + "v", "vcodec": "avc1", "acodec": "none",
+                 "height": 90, "width": 160, "http_headers": {"Cookie": "drop"}}
+        audio = {"protocol": "https", "url": url + "a", "vcodec": "none", "acodec": "aac"}
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            subprocess.run([exe, "-loglevel", "error", "-f", "lavfi", "-i", "color=s=160x90:r=5",
+                            "-f", "lavfi", "-i", "sine=frequency=440", "-t", "1", "-map", "0:v",
+                            "-c:v", "libx264", "video.mp4", "-t", "1", "-map", "1:a", "-c:a", "aac",
+                            "sound.m4a"], check=True)
+            data = {url + "v": Path("video.mp4").read_bytes(), url + "a": Path("sound.m4a").read_bytes()}
+
+            def response(request):
+                blob = data[request.url]
+                return Response(io.BytesIO(blob), request.url, {"Content-Length": str(len(blob))})
+
+            with (
+                patch("yt_dlp.YoutubeDL.YoutubeDL.urlopen", side_effect=response) as http,
+                patch("yt_dlp.YoutubeDL.YoutubeDL.extract_info",
+                      return_value={"duration": 1, "formats": [video, audio]}) as inspect,
+            ):
+                choices = worker.run(page, "inspect")["download_sources"]
+                selected = choices["90"]
+                self.assertNotIn("Cookie", selected[0]["http_headers"])
+                self.assertEqual(worker.run(page, "90", selected=selected), {"ok": True})
+                inspect.assert_called_once()
+                self.assertEqual(http.call_count, 2)
+                subprocess.run([exe, "-v", "error", "-i", "result.mp4", "-map", "0:v:0", "-map", "0:a:0",
+                                "-f", "null", "-"], check=True)
+
+    def test_expired_youtube_selection_refresh(self):
+        from yt_dlp.utils import DownloadError
+
+        page = links.canonical(LINK)
+        source = {"url": "https://r1.googlevideo.com/videoplayback?id=1", "protocol": "https",
+                  "vcodec": "avc1", "acodec": "aac", "height": 360}
+        selected = worker.selected_streams(page, [source])
+        self.assertIsNone(worker.selected_streams("other", selected, from_session=True))
+        self.assertIsNone(worker.selected_streams(page, [source, dict(source, has_drm=True)]))
+        self.assertIsNone(worker.selected_streams(page, [dict(source, url="https://invalid.org/video")]))
+        with (
+            tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp),
+            patch("yt_dlp.YoutubeDL.YoutubeDL.extract_info", side_effect=DownloadError("Sign in to confirm you’re not a bot")) as inspect,
+            patch("yt_dlp.YoutubeDL.YoutubeDL.dl", side_effect=DownloadError("HTTP Error 403")) as dl,
+        ):
+            with self.assertRaisesRegex(worker.MediaError, "yt_verify"):
+                worker.run(page, "360", selected=selected)
+            inspect.assert_called_once()
+            dl.assert_called_once()
+
     def test_youtube_download_then_transcribe(self):
         page = links.canonical(LINK)
         video = {
@@ -518,6 +572,19 @@ class Flows(unittest.IsolatedAsyncioTestCase):
         with patch.object(Bot, "download_file", AsyncMock(side_effect=OSError)):
             await self.send(click=note)
         self.assertEqual(self.worker.call_args.args[1].url, links.canonical(LINK))
+
+    async def test_reuse_youtube_choices_only_for_same_session(self):
+        self.meta["download_sources"] = {"720": [{"url": "test"}]}
+        await self.send(LINK)
+        high = self.actions("editMessageText")[0]
+        ticket = flow.lookup(310, high.split(":")[1])
+        self.assertIsNone(flow.recent_youtube_choices(311, LINK))
+        await self.send(links.canonical(LINK))
+        self.assertEqual(self.actions()[0], high)
+        self.worker.assert_awaited_once()
+        ticket.created -= flow.TTL + 1
+        await self.send(LINK)
+        self.assertEqual(self.worker.await_count, 2)
 
     async def test_repeat_link_offers_only_own_recent_video(self):
         await self.send(LINK)

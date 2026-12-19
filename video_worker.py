@@ -137,6 +137,24 @@ def youtube_ticket(source, page):
     return {"webpage_url": page, "url": address, "protocol": "https", "http_headers": headers}
 
 
+def selected_streams(page, streams, *, from_session=False):
+    """Reuse only complete, direct YouTube streams for the exact selected quality."""
+    if not streams or len(streams) > 2:
+        return None
+    tickets = []
+    for source in streams:
+        if from_session and source.get("webpage_url") != page:
+            return None
+        ticket = youtube_ticket(source, page)
+        if not ticket:
+            return None
+        for key in ("vcodec", "width", "height"):
+            if key in source:
+                ticket[key] = source[key]
+        tickets.append(ticket)
+    return tickets
+
+
 def speech_track(path, section=None):
     """Use a bounded decode. File metadata and Telegram durations can be incorrect."""
     import imageio_ffmpeg
@@ -346,7 +364,7 @@ def convert(paths, kind, copy_video=False, title=None, section=None):
         raise MediaError("large")
 
 
-def run(url, kind, layout=None, text=None, background="dark", subtitles=None, speech_source=None):
+def run(url, kind, layout=None, text=None, background="dark", subtitles=None, speech_source=None, selected=None):
     if subtitles and (layout or not kind.isdigit() or len(subtitles["srt"]) > 150000):
         raise MediaError("convert")
     if url is None:
@@ -368,6 +386,21 @@ def run(url, kind, layout=None, text=None, background="dark", subtitles=None, sp
     def progress(status):
         if (status.get("downloaded_bytes") or 0) > SOURCE_LIMIT:
             raise MediaError("large")
+
+    def render(paths, f, section):
+        title = (
+            {
+                "width": f.get("width"),
+                "height": f.get("height"),
+                "layout": layout,
+                "text": text,
+                "background": background,
+            }
+            if layout
+            else None
+        )
+        convert(paths, kind, avc(f), subtitles or title, section)
+        return {"ok": True}
 
     params = {
         "quiet": True,
@@ -401,22 +434,32 @@ def run(url, kind, layout=None, text=None, background="dark", subtitles=None, sp
     }
     try:
         with YoutubeDL(params) as ydl:
-            if (kind == "speech" and url.startswith("https://www.youtube.com/watch?")
-                    and speech_source and speech_source.get("webpage_url") == url):
-                cached = youtube_ticket(speech_source, url)
-                if cached:
-                    path = Path("selected.bin")
-                    try:
-                        ok, _ = ydl.dl(str(path), cached)
-                    except DownloadError as exc:
-                        # Expired media links need a fresh format lookup. Don't retry a challenge.
-                        if "http error 403" not in str(exc).lower():
-                            raise
-                        ok = False
-                    if ok and path.is_file():
-                        return speech_track(path)
-                    path.unlink(missing_ok=True)
-                    Path("selected.bin.part").unlink(missing_ok=True)
+            if url.startswith("https://www.youtube.com/watch?"):
+                saved = None
+                if kind == "speech" and speech_source:
+                    saved = selected_streams(url, [speech_source], from_session=True)
+                elif kind.isdigit() or kind in {"audio", "note"}:
+                    saved = selected_streams(url, selected, from_session=True)
+                if saved:
+                    paths = []
+                    for i, stream in enumerate(saved):
+                        path = Path("selected.bin" if i == 0 else "selected-audio.bin")
+                        try:
+                            ok, _ = ydl.dl(str(path), stream)
+                        except DownloadError as exc:
+                            if "http error 403" not in str(exc).lower():
+                                raise
+                            ok = False
+                        if not ok or not path.is_file():
+                            # Refresh both tracks together once if the direct URL expired.
+                            for part in [*paths, path, path.with_suffix(".bin.part")]:
+                                part.unlink(missing_ok=True)
+                            break
+                        paths.append(path)
+                    else:
+                        if kind == "speech":
+                            return speech_track(paths[0])
+                        return render(paths, saved[0], None)
             if url.startswith("https://vk.com/wall"):
                 post = ydl.extract_info(url, download=False, process=False)
                 videos = set()
@@ -451,6 +494,10 @@ def run(url, kind, layout=None, text=None, background="dark", subtitles=None, sp
                     "duration": duration,
                     "sizes": {k: sum(size(f, duration) for f in fs) for k, fs in choices.items()},
                 }
+                if url.startswith("https://www.youtube.com/watch?") and not section:
+                    result["download_sources"] = {
+                        k: tickets for k, fs in choices.items() if (tickets := selected_streams(url, fs))
+                    }
                 if source and not section:
                     result["speech_source"] = youtube_ticket(source, url)
                 return result
@@ -489,20 +536,7 @@ def run(url, kind, layout=None, text=None, background="dark", subtitles=None, sp
                 paths.append(path)
             if kind == "speech":
                 return speech_track(paths[0], section)
-            f = streams[0]
-            title = (
-                {
-                    "width": f.get("width"),
-                    "height": f.get("height"),
-                    "layout": layout,
-                    "text": text,
-                    "background": background,
-                }
-                if layout
-                else None
-            )
-            convert(paths, kind, avc(f), subtitles or title, section)
-            return {"ok": True}
+            return render(paths, streams[0], section)
     except DownloadError as exc:
         cause = str(exc).lower()
         # YouTube's verification prompt also mentions sign-in and cookies.
