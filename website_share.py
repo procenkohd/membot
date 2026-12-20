@@ -73,7 +73,7 @@ async def deliver(message, mode):
         async with _slots, aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as session:
             result = await retrieve(session, proof, key)
             if not result:
-                await message.answer("уже выдал файл или прошло 10 минут. на сайте нажми «Поделиться» ещё раз.")
+                await message.answer("ссылка уже не работает. на сайте нажми «Получить в Telegram» ещё раз.")
                 return
             images, caption = result
             files = [BufferedInputFile(b, filename=f"memnik-{i}.png") for i, b in enumerate(images, 1)]

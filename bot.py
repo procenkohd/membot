@@ -163,7 +163,7 @@ class SubscriptionGateMiddleware(BaseMiddleware):
                 if website_share.TOKEN.fullmatch(mode or ""):
                     if event.chat.type != "private":
                         return
-                    text = "картинка с сайта ждёт 10 минут. подпишись на канал и нажми «Проверить» — пришлю PNG."
+                    text = "подпишись на канал и нажми «Проверить» — пришлю картинку."
                 await event.answer(text, reply_markup=subscribe_kb(mode))
             return  # дальше хендлер не пускаем
 
