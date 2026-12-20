@@ -17,6 +17,7 @@ from video_worker import LIMIT
 from youtube_text import video_id
 
 API = "https://api.interapi.dev/api/v1/youtube"
+log = logging.getLogger(__name__)
 DB = data_path("interapi.sqlite3")
 QUALITIES = ("1080", "720", "480", "360", "240", "144")
 
@@ -55,9 +56,15 @@ def claim_test(code):
         )
 
 
-def check_status(status):
+def check_status(status, stage):
     if status != 200:
-        logging.getLogger(__name__).warning("InterAPI HTTP %d", status)
+        log.warning("InterAPI %s HTTP %d", stage, status)
+    if status in {301, 302, 303, 307, 308}:
+        raise MediaError("provider_redirect")
+    if status == 413:
+        raise MediaError("large")
+    if status in {408, 504}:
+        raise MediaError("timeout")
     if status == 429:
         raise MediaError("rate_limit")
     if status == 402:
@@ -151,15 +158,21 @@ async def inspect(uid, url):
                 API, params={"url": url}, headers=headers, allow_redirects=False
             ) as response,
         ):
-            check_status(response.status)
+            check_status(response.status, "formats")
             body = bytearray()
             async for chunk in response.content.iter_chunked(16384):
                 body.extend(chunk)
                 if len(body) > 512 * 1024:
                     raise MediaError("provider")
-            return formats(json.loads(body))
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, RecursionError):  # noqa: UP041
-        raise MediaError("provider") from None
+            try:
+                return formats(json.loads(body))
+            except MediaError as exc:
+                if str(exc) == "provider":
+                    log.warning("InterAPI formats: no usable media in response")
+                raise
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, RecursionError) as exc:  # noqa: UP041
+        log.warning("InterAPI formats: %s", type(exc).__name__)
+        raise MediaError("timeout" if isinstance(exc, asyncio.TimeoutError) else "provider") from None
 
 
 async def download(item, kind, folder):
@@ -169,6 +182,7 @@ async def download(item, kind, folder):
     if not video and not audio:
         raise MediaError("changed")
     total = 0
+    stream = "connect"
     try:
         async with aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=95, connect=10)
@@ -176,12 +190,17 @@ async def download(item, kind, folder):
             for tag, stream in ((video, "video"), (audio, "audio")):
                 if not tag:
                     continue
-                params = {"url": item.url, "kind": stream, "format_id": tag}
+                # The default auto mode may redirect to a CDN. Request bytes from
+                # InterAPI itself and never forward our key to a redirect target.
+                params = {"url": item.url, "kind": stream, "format_id": tag, "mode": "file"}
                 async with client.get(
                     API + "/file", params=params, headers=headers, allow_redirects=False
                 ) as r:
-                    check_status(r.status)
-                    if r.content_type.startswith(("application/json", "text/")):
+                    check_status(r.status, stream)
+                    if r.content_type.startswith(("application/json", "text/")) or r.content_type in {
+                        "application/vnd.apple.mpegurl", "application/x-mpegurl", "application/dash+xml",
+                    }:
+                        log.warning("InterAPI %s: expected file, received non-media response", stream)
                         raise MediaError("provider")
                     if total + (r.content_length or 0) > LIMIT:
                         raise MediaError("large")
@@ -193,6 +212,8 @@ async def download(item, kind, folder):
                                 raise MediaError("large")
                             out.write(chunk)
                         if not out.tell():
+                            log.warning("InterAPI %s: empty file", stream)
                             raise MediaError("provider")
-    except (aiohttp.ClientError, asyncio.TimeoutError):  # noqa: UP041
-        raise MediaError("provider") from None
+    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:  # noqa: UP041
+        log.warning("InterAPI %s: %s", stream, type(exc).__name__)
+        raise MediaError("timeout" if isinstance(exc, asyncio.TimeoutError) else "provider") from None

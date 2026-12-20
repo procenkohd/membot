@@ -6,6 +6,8 @@ import os
 import subprocess
 import tempfile
 import unittest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -108,6 +110,8 @@ class Provider(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.temp / "input.bin").read_bytes(), b"combined")
         self.assertEqual(get.call_args_list[0].args, (fs.API,))
         self.assertEqual(get.call_args_list[1].args, (fs.API + "/file",))
+        self.assertEqual(get.call_args_list[1].kwargs["params"]["mode"], "file")
+        self.assertNotIn("mode", get.call_args_list[0].kwargs["params"])
         for call in get.call_args_list:
             self.assertFalse(call.kwargs["allow_redirects"])
             self.assertEqual(call.kwargs["headers"], {"X-API-Key": "test-key"})
@@ -121,10 +125,45 @@ class Provider(unittest.IsolatedAsyncioTestCase):
         large.__aenter__.return_value.content_length = worker.LIMIT + 1
         self.requests(self.reply(status=401), self.reply(status=302), large)
         item = flow.Session(310, URL, tracks={"audio": (None, "140")})
-        for failure in ["provider_auth", "provider", "large"]:
+        for failure in ["provider_auth", "provider_redirect", "large"]:
             with self.assertRaisesRegex(worker.MediaError, failure):
                 await fs.download(item, "audio", self.temp)
         self.assertFalse((self.temp / "input.bin").exists())
+
+    async def test_file_mode_over_http(self):
+        requests = []
+        async def file(request):
+            requests.append((dict(request.query), request.headers.get("X-API-Key")))
+            if request.query.get("mode") != "file":
+                raise web.HTTPFound("/cdn")
+            return web.Response(body=b"media")
+
+        app = web.Application()
+        app.router.add_get("/youtube/file", file)
+        async with TestServer(app) as server:
+            with patch.object(fs, "API", str(server.make_url("/youtube"))):
+                item = flow.Session(310, URL, tracks=fs.formats(self.metadata())["tracks"])
+                for kind in ("720", "audio", "speech", "note"):
+                    folder = self.temp / kind
+                    folder.mkdir()
+                    await fs.download(item, kind, folder)
+                    self.assertEqual((folder / "input.bin").read_bytes(), b"media")
+        self.assertEqual([q["kind"] for q, _ in requests], ["video", "audio", "audio", "audio", "video"])
+        for query, key in requests:
+            self.assertEqual(key, "test-key")
+            self.assertEqual(set(query), {"url", "kind", "mode", "format_id"})
+            self.assertEqual(query["mode"], "file")
+
+    async def test_redirect_is_never_followed_or_logged_with_key(self):
+        get = self.requests(self.reply(status=302))
+        item = flow.Session(310, URL, tracks={"360": ("18", None)})
+        with self.assertLogs("interapi") as logs, self.assertRaisesRegex(worker.MediaError, "provider_redirect"):
+            await fs.download(item, "360", self.temp)
+        self.assertFalse(get.call_args.kwargs["allow_redirects"])
+        get.assert_called_once()
+        self.assertIn("video HTTP 302", logs.output[0])
+        self.assertNotIn("test-key", str(logs.output))
+        self.assertNotIn(CODE, str(logs.output))
 
     async def test_host_test_runs_once(self):
         async def fake_worker(folder, item, quality):

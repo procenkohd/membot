@@ -44,7 +44,8 @@ HELP = (
     "присылай открытые ролики, которые можно скачивать."
 )
 ERRORS = {
-    "provider": "сервис не смог подготовить видео. попробуй другое качество или другой открытый ролик.",
+    "provider": "не удалось получить ответ от сервиса загрузки YouTube. попробуй позже.",
+    "provider_redirect": "сервис YouTube вернул перенаправление вместо файла. попробуй позже.",
     "provider_auth": "сервис загрузки YouTube сейчас недоступен.",
     "provider_limit": "лимит сервиса загрузки YouTube закончился.",
     "no_audio": "не нашёл звуковую дорожку. пришли запись с голосом.",
@@ -499,6 +500,9 @@ async def process(message, item, status, kind, layout=None):
             item.download_sources.pop(kind, None)
         retry = keyboard(item) if item.sizes and item.url and key not in {"changed", "private", "access"} else None
         text = ERRORS.get(key, ERRORS["failed"])
+        if item.use_provider and key == "provider":
+            text = ("не удалось получить список форматов YouTube. попробуй позже."
+                    if kind == "inspect" else "сервис загрузки YouTube не отдал файл. попробуй ещё раз позже.")
         if item.url and kind == "inspect" and key in {"yt_verify", "rate_limit", "timeout"}:
             item.retry_at = time.monotonic() + RECHECK_DELAY
             rows = []
