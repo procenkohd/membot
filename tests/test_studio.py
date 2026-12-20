@@ -92,6 +92,44 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
     def entry(self, prefix="submit_custom:"):
         return render_store.get(self.result(prefix).split(":")[-1], 717, 717)
 
+    def prepare_launch(self):
+        self.enterContext(patch.object(bot, "site_launch_ready", True))
+        usage_stats.record(717, "active")
+        usage_stats.prepare_site_launch()
+
+    async def test_site_notice_once(self):
+        self.prepare_launch()
+        await self.send(bot.BTN_CUSTOM_MEME)
+        usage_stats.prepare_site_launch()
+        await self.send(bot.BTN_CUSTOM_MEME)
+        notices = [r for r in self.requests if getattr(r, "disable_notification", None) is True]
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(notices[0].reply_markup.inline_keyboard[0][0].url, "https://memnik.ru/")
+        self.assertIsNot(self.latest("sendMessage"), notices[0])
+
+    async def test_site_notice_covered_by_welcome(self):
+        self.prepare_launch()
+        await self.send("/start")
+        self.assertIn("memnik.ru", self.latest("sendMessage").text)
+        self.assertFalse(usage_stats.claim_site_notice(717))
+
+    async def test_launch_window_and_restart(self):
+        import asyncio
+        from contextlib import closing
+        today = usage_stats.datetime.now(usage_stats.TZ).date()
+        with closing(usage_stats._connect()) as db, db:
+            for uid, days in [(717, 29), (718, 30)]:
+                db.execute("INSERT INTO usage VALUES (?, ?, 'active', 1)",
+                           ((today - usage_stats.timedelta(days=days)).isoformat(), uid))
+        usage_stats.prepare_site_launch()
+        usage_stats.record(719, "active")
+        usage_stats.prepare_site_launch()
+        self.assertFalse(usage_stats.claim_site_notice(719))
+        self.assertFalse(usage_stats.claim_site_notice(718))
+        claims = await asyncio.gather(*(asyncio.to_thread(usage_stats.claim_site_notice, 717)
+                                        for _ in range(3)))
+        self.assertEqual(sum(claims), 1)
+
     async def test_command_like_caption_and_forward_are_not_submissions(self):
         with patch.object(bot.phrase_queue, "add_submission") as queue:
             await self.send("/start")

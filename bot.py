@@ -114,6 +114,28 @@ def subscribe_kb(mode=None) -> InlineKeyboardMarkup:
     )
 
 
+site_launch_ready = False
+
+
+async def site_notice(message, uid, *, covered=False):
+    if (not site_launch_ready or not isinstance(message, Message)
+            or message.chat.type != "private" or message.chat.id != uid or uid == ADMIN_ID):
+        return
+    try:
+        if not await asyncio.to_thread(usage_stats.claim_site_notice, uid) or covered:
+            return
+        await asyncio.wait_for(message.answer(
+            "у Никеланджело теперь есть сайт. там сразу видно всю переписку, "
+            "а если написал не за того — просто нажми на имя над репликой.\n\n"
+            "ещё там мемы, открытки и цитаты. это первая версия, буду допиливать.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="Открыть memnik.ru", url="https://memnik.ru/")
+            ]]), disable_notification=True,
+        ), timeout=4)
+    except Exception:
+        logger.warning("Skipped optional site notice", exc_info=True)
+
+
 class SubscriptionGateMiddleware(BaseMiddleware):
     """Блокирует вообще любое действие в боте, пока юзер не подписан на канал.
     Саму кнопку «Проверить» (check_sub) всегда пропускает — иначе юзер
@@ -173,6 +195,13 @@ class SubscriptionGateMiddleware(BaseMiddleware):
                 stats.track(user.id)
             except Exception:
                 logger.exception("Failed to track stats")
+
+        # Never interleave an announcement with a draft, a callback or a file handoff.
+        if (site_launch_ready and user and isinstance(event, Message) and not user.is_bot
+                and not event.forward_origin and not event.media_group_id
+                and data.get("raw_state") is None and not (event.text or "").startswith("/")):
+            if event.text != BTN_HELP:
+                await site_notice(event, user.id)
 
         return await handler(event, data)
 
@@ -513,10 +542,12 @@ async def start_mode(message, state, uid, mode):
     if website_share.TOKEN.fullmatch(mode or ""):
         if message.chat.type == "private" and message.chat.id == uid:
             await website_share.deliver(message, mode)
+            await site_notice(message, uid, covered=True)
         return
     await reset_state(state)
     if mode not in ui.SHARE_MODES or (mode == "speech" and not SPEECH_READY):
         await message.answer(START_TEXT, reply_markup=main_kb)
+        await site_notice(message, uid, covered=True)
         return
     usage_stats.record(uid, "shared_start")
     if mode in studio.FIRST_STEP:
@@ -595,6 +626,7 @@ async def cmd_speech(message: Message, state: FSMContext) -> None:
 async def cmd_help(message: Message, state: FSMContext) -> None:
     await reset_state(state)
     await message.answer(build_help_text(), reply_markup=main_kb)
+    await site_notice(message, message.from_user.id, covered=True)
 
 
 @dp.message(F.text, ~F.forward_origin, Command("reset"))
@@ -1561,6 +1593,12 @@ async def main() -> None:
     if not BOT_TOKEN:
         raise SystemExit("Не задан BOT_TOKEN. Сделай: export BOT_TOKEN='твой_токен_от_BotFather'")
 
+    global site_launch_ready
+    try:
+        await asyncio.to_thread(usage_stats.prepare_site_launch)
+        site_launch_ready = True
+    except Exception:
+        logger.exception("Site announcement unavailable, continuing without it")
     dp.include_router(chatflow.router)
     dp.include_router(stickers.router)
     bot = Bot(token=BOT_TOKEN)

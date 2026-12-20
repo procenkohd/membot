@@ -130,3 +130,24 @@ def dislike_report(phrases) -> str:
     if not lines:
         return "Пока нет оценок для фраз из текущей базы."
     return "«Не смешно» за всё время · разных людей на фразу\n\n" + "\n\n".join(lines[:10])
+
+
+def prepare_site_launch():
+    """Freeze the last 30 Moscow calendar days before polling records new activity."""
+    with closing(_connect()) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS site_launch (user_id INTEGER PRIMARY KEY, shown INTEGER NOT NULL DEFAULT 0)")
+        today = datetime.now(TZ).date()
+        if db.execute("INSERT OR IGNORE INTO meta VALUES ('memnik_launch_v1', ?)",
+                      (today.isoformat(),)).rowcount:
+            db.execute("""INSERT OR IGNORE INTO site_launch(user_id)
+                          SELECT DISTINCT user_id FROM usage WHERE day BETWEEN ? AND ?
+                          AND user_id > 0 AND user_id != ?""",
+                       ((today - timedelta(days=29)).isoformat(), today.isoformat(),
+                        int(os.environ.get("ADMIN_ID", "0") or 0)))
+
+
+def claim_site_notice(uid):
+    """Atomic across concurrent updates and bot restarts."""
+    with closing(sqlite3.connect(DB_FILE, timeout=1)) as db, db:
+        return bool(db.execute("UPDATE site_launch SET shown=1 WHERE user_id=? AND shown=0",
+                               (uid,)).rowcount)
