@@ -52,6 +52,7 @@ import video_flow
 import speech
 import speech_ui
 import usage_stats
+import website_share
 import submission_queue
 import chatflow
 import stickers
@@ -95,6 +96,8 @@ def shared_mode(text):
     command, _, payload = (text or "").partition(" ")
     if command.split("@")[0] == "/start" and payload.startswith("make_") and payload[5:] in ui.SHARE_MODES:
         return payload[5:]
+    if command.split("@")[0] == "/start" and website_share.TOKEN.fullmatch(payload):
+        return payload
     return None
 
 
@@ -157,6 +160,10 @@ class SubscriptionGateMiddleware(BaseMiddleware):
                         text = "🎙 здесь можно расшифровать голосовое, кружок или видео и получить пересказ.\n\n" + text
                     elif (event.text or "").startswith("/start") or mode == "download":
                         text = video_flow.HINT + "\n\n" + text
+                if website_share.TOKEN.fullmatch(mode or ""):
+                    if event.chat.type != "private":
+                        return
+                    text = "картинка с сайта ждёт 10 минут. подпишись на канал и нажми «Проверить» — пришлю PNG."
                 await event.answer(text, reply_markup=subscribe_kb(mode))
             return  # дальше хендлер не пускаем
 
@@ -501,6 +508,10 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
 
 
 async def start_mode(message, state, uid, mode):
+    if website_share.TOKEN.fullmatch(mode or ""):
+        if message.chat.type == "private" and message.chat.id == uid:
+            await website_share.deliver(message, mode)
+        return
     await reset_state(state)
     if mode not in ui.SHARE_MODES or (mode == "speech" and not SPEECH_READY):
         await message.answer(START_TEXT, reply_markup=main_kb)

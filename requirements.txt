@@ -5,3 +5,4 @@ pymorphy3==2.0.3
 yt-dlp[default]==2026.12.12
 deno==2.9.9
 imageio-ffmpeg==0.6.0
+pycryptodomex==3.23.0
