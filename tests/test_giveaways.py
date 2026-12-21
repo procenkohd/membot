@@ -5,6 +5,11 @@ import giveaways as g
 
 
 class GiveawayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_confirmation_retries_transient_error(self):
+        with patch.object(g, '_post', side_effect=[TimeoutError(), {'state':'approved'}]) as post:
+            self.assertEqual(await g.call('tgConfirm', uid=123, id='a'*32), {'state':'approved'})
+            self.assertEqual(post.await_count, 2)
+
     def setUp(self):
         self.draw = dict(id='a'*32, title='Розыгрыш', channels=['@memasnekit'], ends=1900000000000, prizes=[2,1],kind='any')
         self.bot = NS(get_chat_member=AsyncMock(return_value=NS(status='member')),send_message=AsyncMock())

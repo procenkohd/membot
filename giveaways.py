@@ -18,10 +18,24 @@ log = logging.getLogger(__name__)
 
 
 async def call(action, **fields):
+    if action not in ('tgPrompt', 'tgConfirm', 'tgReject'):
+        return await _post(action, **fields)
+    for attempt in range(2):
+        try:
+            return await asyncio.wait_for(_post(action, **fields), timeout=8)
+        except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as error:
+            log.warning('site login %s attempt %d: %s', action, attempt+1, type(error).__name__)
+            if attempt:
+                raise
+            await asyncio.sleep(.35)
+
+
+async def _post(action, **fields):
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
         async with session.post(API, json=dict(action=action, **fields),
                                 headers={'Authorization': 'Bearer '+KEY}, allow_redirects=False) as r:
             if r.status != 200:
+                log.warning('site service %s HTTP %d', action, r.status)
                 raise RuntimeError('draw service unavailable')
             return await r.json()
 
@@ -155,9 +169,12 @@ async def confirm_login(callback):
     if not decision or not msg or msg.chat.type != "private" or msg.chat.id != uid:
         return await callback.answer()
     try:
+        await callback.answer()
+    except TelegramBadRequest:
+        pass
+    try:
         result = await call('tgConfirm' if decision[1]=='yes' else 'tgReject', uid=uid, id=decision[2])
     except Exception:
-        return await callback.answer('Не удалось связаться с сайтом. Попробуй снова.', show_alert=True)
-    await callback.answer()
+        return await msg.answer('Нет ответа от сайта. Если вход ещё не выполнен, нажми кнопку выше ещё раз.')
     text = {'approved':'Вход подтверждён. Вернись на сайт.', 'denied':'Вход отменён.'}
     await msg.edit_text(text.get(result.get('state'), 'Запрос уже закрыт.'))
