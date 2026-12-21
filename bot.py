@@ -53,6 +53,7 @@ import speech
 import speech_ui
 import usage_stats
 import website_share
+import giveaways
 import submission_queue
 import chatflow
 import stickers
@@ -96,6 +97,8 @@ def shared_mode(text):
     command, _, payload = (text or "").partition(" ")
     if command.split("@")[0] == "/start" and payload.startswith("make_") and payload[5:] in ui.SHARE_MODES:
         return payload[5:]
+    if command.split("@")[0] == "/start" and giveaways.MODE.fullmatch(payload):
+        return payload
     if command.split("@")[0] == "/start" and website_share.TOKEN.fullmatch(payload):
         return payload
     return None
@@ -182,6 +185,8 @@ class SubscriptionGateMiddleware(BaseMiddleware):
                         text = "🎙 здесь можно расшифровать голосовое, кружок или видео и получить пересказ.\n\n" + text
                     elif (event.text or "").startswith("/start") or mode == "download":
                         text = video_flow.HINT + "\n\n" + text
+                if giveaways.MODE.fullmatch(mode or ""):
+                    text = "Для участия в розыгрыше подпишись на канал и нажми «Проверить»."
                 if website_share.TOKEN.fullmatch(mode or ""):
                     if event.chat.type != "private":
                         return
@@ -539,6 +544,8 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
 
 
 async def start_mode(message, state, uid, mode):
+    if giveaways.MODE.fullmatch(mode or ""):
+        return await giveaways.enter(message, uid, mode, SUBSCRIPTION_CHANNEL_ID, CHANNEL_URL)
     if website_share.TOKEN.fullmatch(mode or ""):
         if message.chat.type == "private" and message.chat.id == uid:
             await website_share.deliver(message, mode)
@@ -1603,6 +1610,8 @@ async def main() -> None:
     dp.include_router(stickers.router)
     bot = Bot(token=BOT_TOKEN)
     checks = [asyncio.create_task(video_flow.check_provider())]
+    if giveaways.KEY:
+        checks.append(asyncio.create_task(giveaways.run(bot, SUBSCRIPTION_CHANNEL_ID)))
     if SPEECH_READY:
         checks.append(asyncio.create_task(speech.check_installation()))
     try:
