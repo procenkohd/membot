@@ -97,7 +97,7 @@ def shared_mode(text):
     command, _, payload = (text or "").partition(" ")
     if command.split("@")[0] == "/start" and payload.startswith("make_") and payload[5:] in ui.SHARE_MODES:
         return payload[5:]
-    if command.split("@")[0] == "/start" and payload == "memnik_gifts":
+    if command.split("@")[0] == "/start" and (payload == "memnik_gifts" or giveaways.LOGIN.fullmatch(payload)):
         return payload
     if command.split("@")[0] == "/start" and giveaways.MODE.fullmatch(payload):
         return payload
@@ -158,6 +158,12 @@ class SubscriptionGateMiddleware(BaseMiddleware):
         if isinstance(event, CallbackQuery) and (event.data or "").split(":")[0] == "check_sub":
             return await handler(event, data)
 
+        if (isinstance(event, Message) and not event.forward_origin and event.chat.type == "private"
+                and giveaways.LOGIN.fullmatch(shared_mode(event.text) or "")
+                and data["handler"].callback is cmd_start):
+            return await handler(event, data)
+        if isinstance(event, CallbackQuery) and giveaways.DECISION.fullmatch(event.data or ""):
+            return await handler(event, data)
         user = event.from_user
         bot: Bot = data["bot"]
         if not SUBSCRIPTION_CHANNEL_ID and data["handler"].flags.get("video_subscriber"):
@@ -547,7 +553,9 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
 
 async def start_mode(message, state, uid, mode):
     if mode == "memnik_gifts":
-        return await giveaways.gift_login(message, uid)
+        return await message.answer("Войти в Мемник → https://memnik.ru/fejk-perepiska-telegram.html#cabinet")
+    if giveaways.LOGIN.fullmatch(mode or ""):
+        return await giveaways.site_login(message, uid, mode[6:])
     if giveaways.MODE.fullmatch(mode or ""):
         return await giveaways.enter(message, uid, mode, SUBSCRIPTION_CHANNEL_ID, CHANNEL_URL)
     if website_share.TOKEN.fullmatch(mode or ""):
@@ -589,6 +597,11 @@ async def cmd_feedback(message: Message) -> None:
         logger.exception("Could not read feedback")
         report = "не получилось прочитать оценки, попробуй позже"
     await message.answer(report)
+
+
+@dp.callback_query(F.data.regexp(giveaways.DECISION))
+async def site_auth(callback: CallbackQuery):
+    await giveaways.confirm_login(callback)
 
 
 @dp.callback_query(F.data.startswith("unfunny:"))

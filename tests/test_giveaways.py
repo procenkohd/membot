@@ -52,10 +52,17 @@ class GiftLoginTests(unittest.IsolatedAsyncioTestCase):
     @patch.object(g, 'call')
     async def test_login_private_only(self, call):
         msg = NS(chat=NS(type='group', id=12), answer=AsyncMock())
-        await g.gift_login(msg, 12)
+        ticket = 'a'*32
+        await g.site_login(msg, 12, ticket)
         call.assert_not_awaited()
         msg.chat.type = 'private'
-        call.return_value = {'code': 'a' * 24}
-        await g.gift_login(msg, 12)
-        call.assert_awaited_once_with('telegramCode', uid=12)
-        self.assertIn('a' * 24, msg.answer.await_args.args[0])
+        call.return_value = {'state':'waiting','mark':'🍒 🍔 🍏'}
+        await g.site_login(msg, 12, ticket)
+        call.assert_awaited_once_with('tgPrompt', uid=12, id=ticket)
+        kb = msg.answer.await_args.kwargs['reply_markup']
+        msg.edit_text = AsyncMock()
+        cb = NS(message=msg, from_user=NS(id=12), answer=AsyncMock(), data=kb.inline_keyboard[0][0].callback_data)
+        call.return_value = {'state':'approved'}
+        await g.confirm_login(cb)
+        call.assert_awaited_with('tgConfirm', uid=12, id=ticket)
+        msg.edit_text.assert_awaited_once_with('Вход подтверждён. Вернись на сайт.')

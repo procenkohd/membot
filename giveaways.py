@@ -129,18 +129,35 @@ async def run(bot, main):
         await asyncio.sleep(delay)
 
 
-async def gift_login(message, uid):
+LOGIN = re.compile(r'login_([0-9a-f]{32})')
+DECISION = re.compile(r'^site:(yes|no):([0-9a-f]{32})$')
+
+
+async def site_login(message, uid, ticket):
     if message.chat.type != "private" or message.chat.id != uid:
         return
     try:
-        result = await call("telegramCode", uid=uid)
-        code = result["code"]
-        if not re.fullmatch(r"[a-f0-9]{24}", code):
-            raise ValueError()
+        result = await call('tgPrompt', uid=uid, id=ticket)
     except Exception:
-        return await message.answer("Сейчас не получилось выдать код. Попробуй чуть позже.")
-    await message.answer(
-        f"Код для подарков на memnik.ru\n<code>{code}</code>\n\n"
-        "Нажми на код, чтобы скопировать. Вставь его в редакторе переписки в разделе подарков. "
-        "Код одноразовый, действует 5 минут. Никому его не отправляй.",
-        parse_mode="HTML", protect_content=True)
+        return await message.answer('Не удалось связаться с Мемником. Попробуй ещё раз.')
+    if result.get('state') != 'waiting':
+        return await message.answer('Ссылка устарела. Начни вход на memnik.ru заново.')
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Подтвердить вход", callback_data="site:yes:"+ticket),
+        InlineKeyboardButton(text="Отмена", callback_data="site:no:"+ticket)]])
+    await message.answer("Вход на memnik.ru · "+result['mark']+"\nПодтверждай, только если на сайте те же значки.",
+                         reply_markup=kb, protect_content=True)
+
+
+async def confirm_login(callback):
+    msg, uid = callback.message, callback.from_user.id
+    decision = DECISION.fullmatch(callback.data or '')
+    if not decision or not msg or msg.chat.type != "private" or msg.chat.id != uid:
+        return await callback.answer()
+    try:
+        result = await call('tgConfirm' if decision[1]=='yes' else 'tgReject', uid=uid, id=decision[2])
+    except Exception:
+        return await callback.answer('Не удалось связаться с сайтом. Попробуй снова.', show_alert=True)
+    await callback.answer()
+    text = {'approved':'Вход подтверждён. Вернись на сайт.', 'denied':'Вход отменён.'}
+    await msg.edit_text(text.get(result.get('state'), 'Запрос уже закрыт.'))
