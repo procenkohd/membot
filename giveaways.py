@@ -127,3 +127,20 @@ async def run(bot, main):
             log.warning('Draw worker paused: %s', type(exc).__name__)
             delay = 45
         await asyncio.sleep(delay)
+
+
+async def gift_login(message, uid):
+    if message.chat.type != "private" or message.chat.id != uid:
+        return
+    try:
+        result = await call("telegramCode", uid=uid)
+        code = result["code"]
+        if not re.fullmatch(r"[a-f0-9]{24}", code):
+            raise ValueError()
+    except Exception:
+        return await message.answer("Сейчас не получилось выдать код. Попробуй чуть позже.")
+    await message.answer(
+        f"Код для подарков на memnik.ru\n<code>{code}</code>\n\n"
+        "Нажми на код, чтобы скопировать. Вставь его в редакторе переписки в разделе подарков. "
+        "Код одноразовый, действует 5 минут. Никому его не отправляй.",
+        parse_mode="HTML", protect_content=True)

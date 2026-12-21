@@ -47,3 +47,15 @@ class GiveawayTests(unittest.IsolatedAsyncioTestCase):
         await g.tick(self.bot,'@memasnekit')
         self.assertEqual(self.bot.send_message.await_args.args[0],12)
         call.assert_awaited_with('sent',id=self.draw['id'],n=1,ok=True)
+
+class GiftLoginTests(unittest.IsolatedAsyncioTestCase):
+    @patch.object(g, 'call')
+    async def test_login_private_only(self, call):
+        msg = NS(chat=NS(type='group', id=12), answer=AsyncMock())
+        await g.gift_login(msg, 12)
+        call.assert_not_awaited()
+        msg.chat.type = 'private'
+        call.return_value = {'code': 'a' * 24}
+        await g.gift_login(msg, 12)
+        call.assert_awaited_once_with('telegramCode', uid=12)
+        self.assertIn('a' * 24, msg.answer.await_args.args[0])

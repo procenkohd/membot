@@ -97,6 +97,8 @@ def shared_mode(text):
     command, _, payload = (text or "").partition(" ")
     if command.split("@")[0] == "/start" and payload.startswith("make_") and payload[5:] in ui.SHARE_MODES:
         return payload[5:]
+    if command.split("@")[0] == "/start" and payload == "memnik_gifts":
+        return payload
     if command.split("@")[0] == "/start" and giveaways.MODE.fullmatch(payload):
         return payload
     if command.split("@")[0] == "/start" and website_share.TOKEN.fullmatch(payload):
@@ -544,6 +546,8 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
 
 
 async def start_mode(message, state, uid, mode):
+    if mode == "memnik_gifts":
+        return await giveaways.gift_login(message, uid)
     if giveaways.MODE.fullmatch(mode or ""):
         return await giveaways.enter(message, uid, mode, SUBSCRIPTION_CHANNEL_ID, CHANNEL_URL)
     if website_share.TOKEN.fullmatch(mode or ""):
