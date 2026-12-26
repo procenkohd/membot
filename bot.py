@@ -505,8 +505,14 @@ class AdminStates(StatesGroup):
 
 
 START_TEXT = (
-    "🌐 теперь есть сайт — https://memnik.ru/\n"
-    "в нём видно переписку, пока пишешь. там же мемы, открытки и цитаты.\n\n"
+    "🎵 на сайте теперь можно сделать песню из переписки или своей истории.\n\n"
+    "открой «Переписки» на https://memnik.ru/\nзагрузи скрин чата или выбери «Песня из истории» "
+    "и напиши текст. выбери жанр, послушай пример и посмотри, как будут двигаться титры.\n\n"
+    "там же можно бесплатно собрать мем, открытку или цитату, добавить свои фото и стикеры "
+    "в редакторе и скачать картинку.\n\n"
+    "🎁 хочешь сделать песню бесплатно? подписывайся на нашу группу ВК — "
+    "там разыгрываем генерации → https://vk.ru/memnik_ru\n\n"
+    "а вот что можно сделать прямо в боте 👇\n\n"
     f"{video_flow.HINT}\n"
     + ("🎙 перешли голосовое, кружок или аудио — пришлю текст. под ним можно выбрать пересказ или конспект. "
        "инструкция по расшифровке и субтитрам — /speech.\n" if SPEECH_READY else "")
@@ -581,7 +587,7 @@ async def start_mode(message, state, uid, mode):
         return
     await reset_state(state)
     if mode not in ui.SHARE_MODES or (mode == "speech" and not SPEECH_READY):
-        await message.answer(START_TEXT, reply_markup=main_kb)
+        await message.answer(START_TEXT, reply_markup=main_kb, disable_web_page_preview=True)
         await site_notice(message, uid, covered=True)
         return
     usage_stats.record(uid, "shared_start")
@@ -665,7 +671,7 @@ async def cmd_speech(message: Message, state: FSMContext) -> None:
 @dp.message(F.text == BTN_HELP, ~F.forward_origin)
 async def cmd_help(message: Message, state: FSMContext) -> None:
     await reset_state(state)
-    await message.answer(build_help_text(), reply_markup=main_kb)
+    await message.answer(build_help_text(), reply_markup=main_kb, disable_web_page_preview=True)
     await site_notice(message, message.from_user.id, covered=True)
 
 

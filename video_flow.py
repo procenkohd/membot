@@ -32,7 +32,7 @@ from video_worker import LIMIT, SITES, MediaError, canonical, platform
 log = logging.getLogger(__name__)
 BUTTON = "📥 СКАЧАТЬ ВИДЕО"
 HINT = (
-    "📥 просто пришли ссылку на YouTube, Instagram, TikTok или ВК — "
+    "📥 просто пришли ссылку на Instagram, TikTok или ВК — "
     "выбери качество и скачай видос или только звук.\n"
     "🎥 есть видео на телефоне? пришли его сюда — сделаю кружок или видеомем."
 )
