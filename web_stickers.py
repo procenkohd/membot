@@ -28,7 +28,7 @@ async def offer(message):
             pending.pop(uid, None)
     ticket = secrets.token_hex(10)
     pending[message.from_user.id] = (ticket, name, now + 600)
-    await message.answer(f'Добавить набор {name} в твои стикеры на memnik.ru? Анимации сохранятся как картинки.',
+    await message.answer(f'Добавить набор {name} в твои стикеры на memnik.ru? В скринах будет один кадр. Поддерживаемые анимации доступны в видеоредакторе.',
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text='Добавить набор', callback_data='packyes:'+ticket),
             InlineKeyboardButton(text='Отмена', callback_data='packno:'+ticket)]]))
@@ -49,7 +49,15 @@ def convert(file):
     raise ValueError('image')
 
 
-async def picture(bot, sticker):
+async def picture(bot, sticker, budget=100000):
+    if sticker.is_animated or sticker.is_video:
+        from sticker_motion import encode
+        try:
+            async with slots:
+                src = await bot.download(sticker.file_id, timeout=15)
+                return await asyncio.to_thread(encode, src.getvalue(), sticker.is_animated, budget)
+        except Exception:
+            logging.warning("Sticker animation unavailable, using thumbnail")
     target = sticker.thumbnail if sticker.is_animated or sticker.is_video else sticker
     if not target:
         return None
@@ -78,7 +86,7 @@ async def confirm(callback):
             return await callback.message.edit_text('Выбери набор до 120 стикеров.')
         items = []
         for i in range(0, len(pack.stickers), 4):
-            chunk = await asyncio.gather(*(picture(callback.bot, s) for s in pack.stickers[i:i+4]), return_exceptions=True)
+            chunk = await asyncio.gather(*(picture(callback.bot, s, min(108000, 3840000 // len(pack.stickers))) for s in pack.stickers[i:i+4]), return_exceptions=True)
             items.extend(x for x in chunk if isinstance(x, str))
         if not items:
             return await callback.message.edit_text('Не удалось получить картинки. Проверь ссылку или выбери другой набор.')
