@@ -57,6 +57,7 @@ import giveaways
 import submission_queue
 import chatflow
 import stickers
+import web_stickers
 import ui
 import phrase_queue
 import render_store
@@ -97,7 +98,7 @@ def shared_mode(text):
     command, _, payload = (text or "").partition(" ")
     if command.split("@")[0] == "/start" and payload.startswith("make_") and payload[5:] in ui.SHARE_MODES:
         return payload[5:]
-    if command.split("@")[0] == "/start" and (payload == "memnik_gifts" or giveaways.LOGIN.fullmatch(payload)):
+    if command.split("@")[0] == "/start" and (payload in ("memnik_gifts", "site_stickers") or giveaways.LOGIN.fullmatch(payload)):
         return payload
     if command.split("@")[0] == "/start" and giveaways.MODE.fullmatch(payload):
         return payload
@@ -159,10 +160,12 @@ class SubscriptionGateMiddleware(BaseMiddleware):
             return await handler(event, data)
 
         if (isinstance(event, Message) and not event.forward_origin and event.chat.type == "private"
-                and giveaways.LOGIN.fullmatch(shared_mode(event.text) or "")
+                and (giveaways.LOGIN.fullmatch(shared_mode(event.text) or "") or shared_mode(event.text) == "site_stickers")
                 and data["handler"].callback is cmd_start):
             return await handler(event, data)
         if isinstance(event, CallbackQuery) and giveaways.DECISION.fullmatch(event.data or ""):
+            return await handler(event, data)
+        if data["handler"].callback in (offer_web_pack, confirm_web_pack):
             return await handler(event, data)
         user = event.from_user
         bot: Bot = data["bot"]
@@ -546,12 +549,25 @@ def build_help_text() -> str:
 
 # ---------- старт и помощь ----------
 
+@dp.message(F.chat.type == "private", F.sticker)
+@dp.message(F.chat.type == "private", F.text.regexp(web_stickers.LINK.pattern + "$", flags=web_stickers.LINK.flags))
+async def offer_web_pack(message: Message):
+    await web_stickers.offer(message)
+
+
+@dp.callback_query(F.data.regexp(r"^pack(yes|no):[0-9a-f]{20}$"))
+async def confirm_web_pack(callback: CallbackQuery):
+    await web_stickers.confirm(callback)
+
+
 @dp.message(F.text, ~F.forward_origin, CommandStart())
 async def cmd_start(message: Message, state: FSMContext) -> None:
     await start_mode(message, state, message.from_user.id, shared_mode(message.text))
 
 
 async def start_mode(message, state, uid, mode):
+    if mode == "site_stickers":
+        return await message.answer("Пришли один стикер из нужного набора или ссылку на него. Я предложу добавить набор на memnik.ru.")
     if mode == "memnik_gifts":
         return await message.answer("Войти в Мемник → https://memnik.ru/fejk-perepiska-telegram.html#cabinet")
     if giveaways.LOGIN.fullmatch(mode or ""):

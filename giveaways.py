@@ -31,9 +31,9 @@ async def call(action, **fields):
 
 
 async def _post(action, **fields):
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=40 if action == 'packImport' else 15)) as session:
         async with session.post(API, json=dict(action=action, **fields),
-                                headers={'Authorization': 'Bearer '+KEY}, allow_redirects=False) as r:
+                                headers={'Authorization': 'Bearer '+KEY, **({'X-Sticker-Import':'1'} if action == 'packImport' else {})}, allow_redirects=False) as r:
             if r.status != 200:
                 log.warning('site service %s HTTP %d', action, r.status)
                 raise RuntimeError('draw service unavailable')
